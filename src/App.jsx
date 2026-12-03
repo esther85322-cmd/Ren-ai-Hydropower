@@ -114,6 +114,9 @@ const claimRemind = (today) => {
 };
 const WARRANTY_RATES = Array.from({ length: 11 }, (_, i) => i);
 const payTypeText = (p) => (p.payType === "term" ? `${Number(p.days) || 0} 天票` : p.payType === "sight" ? "即期票" : "匯款／現金");
+// 發包總價存的是未稅價；有勾「加營業稅」的項目另外加稅（四捨五入到元）。舊資料沒有這個欄位，視為不加稅
+const contractTaxOf = (c) => (c.applyTax ? Math.round(((Number(c.totalPrice) || 0) * (Number(c.taxRate) || 0)) / 100) : 0);
+const contractGrossOf = (c) => (Number(c.totalPrice) || 0) + contractTaxOf(c);
 const fmtMoney = (n) =>
   "NT$ " + Math.round(Number(n) || 0).toLocaleString("zh-TW");
 const fmtNum = (n) => {
@@ -833,7 +836,7 @@ export default function WaterElectricLedger() {
         const paid = paidByContract[c.id] || 0;
         const att = attendanceByContract[c.id] || { days: 0, manDays: 0 };
         return {
-          ...c, paid, remaining: (Number(c.totalPrice) || 0) - paid,
+          ...c, paid, tax: contractTaxOf(c), gross: contractGrossOf(c), remaining: contractGrossOf(c) - paid,
           floorTotal: floorTotalByContract[c.id] || 0,
           itemsTotal: itemsTotalByContract[c.id] || 0,
           attendanceDays: att.days, attendanceManDays: att.manDays,
@@ -847,7 +850,7 @@ export default function WaterElectricLedger() {
     [sitePayments]
   );
   const contractTotalPrice = useMemo(
-    () => siteContracts.reduce((s, c) => s + (Number(c.totalPrice) || 0), 0),
+    () => siteContracts.reduce((s, c) => s + contractGrossOf(c), 0),
     [siteContracts]
   );
   const siteOtherExpenses = useMemo(
@@ -893,7 +896,7 @@ export default function WaterElectricLedger() {
   const [newWorker, setNewWorker] = useState({ name: "", dailyRate: "" });
   const emptyWorkLog = { workerId: "", date: todayStr(), days: 1, note: "", dailyRate: "" };
   const [workLogForm, setWorkLogForm] = useState(emptyWorkLog);
-  const emptyContract = { name: "", contractor: "", totalPrice: "", date: todayStr(), note: "" };
+  const emptyContract = { name: "", contractor: "", totalPrice: "", date: todayStr(), note: "", applyTax: false, taxRate: 5 };
   const [contractForm, setContractForm] = useState(emptyContract);
   const emptyPayment = { contractId: "", date: todayStr(), amount: "", note: "" };
   const [paymentForm, setPaymentForm] = useState(emptyPayment);
@@ -1226,7 +1229,7 @@ export default function WaterElectricLedger() {
       showToast("請填寫「工程總稱」與「發包總價」後再新增");
       return;
     }
-    const rec = { id: uid(), ...contractForm, siteId: currentSiteId, totalPrice: Number(contractForm.totalPrice) };
+    const rec = { id: uid(), ...contractForm, siteId: currentSiteId, totalPrice: Number(contractForm.totalPrice), taxRate: Number(contractForm.taxRate) || 0 };
     const next = [rec, ...contracts];
     setContracts(next);
     persistContracts(next);
@@ -4309,6 +4312,32 @@ function LaborTab({
   );
 }
 
+function ContractTaxField({ value, onChange }) {
+  const tax = contractTaxOf(value);
+  return (
+    <Field label="營業稅" wide>
+      <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", minHeight: 40 }}>
+        <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13, color: "var(--text)", cursor: "pointer" }}>
+          <input type="checkbox" checked={!!value.applyTax} onChange={(e) => onChange({ ...value, applyTax: e.target.checked, taxRate: value.taxRate ?? 5 })} style={{ width: 16, height: 16 }} />
+          總價加營業稅
+        </label>
+        {value.applyTax && (
+          <>
+            <span style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 12.5 }}>
+              稅率
+              <input type="number" min="0" step="0.1" value={value.taxRate} onChange={(e) => onChange({ ...value, taxRate: e.target.value })} style={{ width: 60, height: 32 }} />
+              %
+            </span>
+            <span className="muted" style={{ fontFamily: "var(--font-mono)", fontSize: 13 }}>
+              稅額：{fmtMoney(tax)}　含稅總價：{fmtMoney(contractGrossOf(value))}
+            </span>
+          </>
+        )}
+      </div>
+    </Field>
+  );
+}
+
 function ContractsTab({
   updateContract, renameVendor,
   addContractFile, deleteContractFile, openContractFile,
@@ -4326,7 +4355,7 @@ function ContractsTab({
   const [vendorDraft, setVendorDraft] = useState("");
   const startEditContract = (c) => {
     setEditingContractId(c.id);
-    setContractDraft({ contractor: c.contractor || "", name: c.name || "", date: c.date || "", totalPrice: c.totalPrice ?? "", note: c.note || "" });
+    setContractDraft({ contractor: c.contractor || "", name: c.name || "", date: c.date || "", totalPrice: c.totalPrice ?? "", note: c.note || "", applyTax: !!c.applyTax, taxRate: c.taxRate ?? 5 });
   };
   const cancelEditContract = () => { setEditingContractId(null); setContractDraft(null); };
   const saveEditContract = (id) => {
@@ -4337,6 +4366,8 @@ function ContractsTab({
       date: contractDraft.date,
       totalPrice: contractDraft.totalPrice === "" ? "" : Number(contractDraft.totalPrice) || 0,
       note: contractDraft.note.trim(),
+      applyTax: !!contractDraft.applyTax,
+      taxRate: Number(contractDraft.taxRate) || 0,
     });
     cancelEditContract();
   };
@@ -4354,7 +4385,7 @@ function ContractsTab({
       if (!map[key]) map[key] = { vendor: key, contracts: [], paid: 0, totalPrice: 0, itemsTotal: 0, floorTotal: 0 };
       map[key].contracts.push(c);
       map[key].paid += c.paid;
-      map[key].totalPrice += Number(c.totalPrice) || 0;
+      map[key].totalPrice += c.gross;
       map[key].itemsTotal += c.itemsTotal;
       map[key].floorTotal += c.floorTotal;
     });
@@ -4368,13 +4399,13 @@ function ContractsTab({
   }, [contractRows]);
 
   const handleExportExcel = () => exportExcel("發包與領款", [
-    { name: "發包項目", rows: contractRows.map((c) => ({ 廠商: c.contractor || "未指定廠商", 工程總稱: c.name, 發包日期: c.date, 發包總價: Number(c.totalPrice) || 0, 已領款: c.paid, 尚未付款: c.remaining, 項目明細合計: c.itemsTotal, 備註: c.note || "" })) },
+    { name: "發包項目", rows: contractRows.map((c) => ({ 廠商: c.contractor || "未指定廠商", 工程總稱: c.name, 發包日期: c.date, 未稅總價: Number(c.totalPrice) || 0, 稅額: c.tax, 發包總價含稅: c.gross, 已領款: c.paid, 尚未付款: c.remaining, 項目明細合計: c.itemsTotal, 備註: c.note || "" })) },
     { name: "請款項目明細", rows: contractItems.map((it) => ({ 廠商: contractNameById[it.contractId]?.contractor || "", 工程總稱: contractNameById[it.contractId]?.name || "", 日期: it.date, 項目: it.name, 樓層: it.floor || "", 百分比: it.percent === undefined ? "" : it.percent, 金額: Number(it.amount) || 0, 已匯入領款: it.paidImported ? "是" : "否", 備註: it.note || "" })) },
     { name: "領款紀錄", rows: payments.map((p) => ({ 廠商: contractNameById[p.contractId]?.contractor || "", 工程總稱: contractNameById[p.contractId]?.name || "", 日期: p.date, 金額: Number(p.amount) || 0, 備註: p.note || "" })) },
     { name: "出工紀錄", rows: contractWorkLogs.map((l) => ({ 廠商: contractNameById[l.contractId]?.contractor || "", 工程總稱: contractNameById[l.contractId]?.name || "", 日期: l.date, 人數: l.headcount, 備註: l.note || "" })) },
   ]);
   const handleExportWord = () => exportWord("發包與領款", "發包項目與領款紀錄", [
-    { title: "發包項目總覽", headers: ["廠商", "工程總稱", "發包總價", "已領款", "尚未付款"], rows: contractRows.map((c) => [c.contractor || "未指定廠商", c.name, fmtMoney(c.totalPrice), fmtMoney(c.paid), fmtMoney(c.remaining)]) },
+    { title: "發包項目總覽", headers: ["廠商", "工程總稱", "未稅總價", "稅額", "發包總價（含稅）", "已領款", "尚未付款"], rows: contractRows.map((c) => [c.contractor || "未指定廠商", c.name, fmtMoney(c.totalPrice), c.tax ? fmtMoney(c.tax) : "—", fmtMoney(c.gross), fmtMoney(c.paid), fmtMoney(c.remaining)]) },
     { title: "請款項目明細", headers: ["廠商", "工程總稱", "日期", "項目", "樓層", "百分比", "金額"], rows: contractItems.map((it) => [contractNameById[it.contractId]?.contractor || "", contractNameById[it.contractId]?.name || "", it.date, it.name, it.floor || "—", it.percent === undefined ? "—" : `${it.percent}%`, fmtMoney(it.amount)]) },
     { title: "領款紀錄", headers: ["廠商", "工程總稱", "日期", "金額", "備註"], rows: payments.map((p) => [contractNameById[p.contractId]?.contractor || "", contractNameById[p.contractId]?.name || "", p.date, fmtMoney(p.amount), p.note || ""]) },
     { title: "出工紀錄", headers: ["廠商", "工程總稱", "日期", "人數", "備註"], rows: contractWorkLogs.map((l) => [contractNameById[l.contractId]?.contractor || "", contractNameById[l.contractId]?.name || "", l.date, l.headcount, l.note || ""]) },
@@ -4395,7 +4426,7 @@ function ContractsTab({
       {/* Contract summary */}
       <div className="wel-labor-summary">
         <div className="wel-labor-stat">
-          <span>發包總價（已建立項目）</span>
+          <span>發包總價（已建立項目{contractRows.some((c) => c.tax > 0) ? `，含稅額 ${fmtMoney(contractRows.reduce((s, c) => s + c.tax, 0))}` : ""}）</span>
           <b>{fmtMoney(contractTotalPrice)}</b>
         </div>
         <div className="wel-labor-stat">
@@ -4421,9 +4452,10 @@ function ContractsTab({
           <Field label="發包日期">
             <input type="date" value={contractForm.date} onChange={(e) => setContractForm({ ...contractForm, date: e.target.value })} />
           </Field>
-          <Field label="發包總價（選填，可留空改用項目明細加總）">
+          <Field label="發包總價（未稅）">
             <input type="number" min="0" step="any" value={contractForm.totalPrice} onChange={(e) => setContractForm({ ...contractForm, totalPrice: e.target.value })} />
           </Field>
+          <ContractTaxField value={contractForm} onChange={setContractForm} />
           <Field label="備註" wide>
             <input placeholder="選填" value={contractForm.note} onChange={(e) => setContractForm({ ...contractForm, note: e.target.value })} />
           </Field>
@@ -4460,7 +4492,7 @@ function ContractsTab({
             </div>
             <div className="wel-pipes">
               {vg.contracts.map((c) => {
-            const pct = c.totalPrice > 0 ? Math.min(100, (c.paid / c.totalPrice) * 100) : 0;
+            const pct = c.gross > 0 ? Math.min(100, (c.paid / c.gross) * 100) : 0;
             const isOpen = expandedId === c.id;
             const mismatch = c.floorTotal > 0 && c.totalPrice > 0 && Math.round(c.floorTotal) !== Math.round(c.totalPrice);
             return (
@@ -4471,7 +4503,7 @@ function ContractsTab({
                   </button>
                   <span className="wel-contract-name">{c.name}</span>
                   {c.contractor && <span className="muted mono" style={{ fontSize: 11.5 }}>{c.contractor}</span>}
-                  <span className="wel-contract-amt">{fmtMoney(c.paid)} / {fmtMoney(c.totalPrice)}</span>
+                  <span className="wel-contract-amt">{fmtMoney(c.paid)} / {fmtMoney(c.gross)}</span>
                   <button className="wel-icon-btn" title="修改廠商／發包資料" onClick={() => (editingContractId === c.id ? cancelEditContract() : startEditContract(c))}><Pencil size={14} /></button>
                   <button className="wel-icon-btn" onClick={() => deleteContract(c.id)}><Trash2 size={14} /></button>
                 </div>
@@ -4481,13 +4513,19 @@ function ContractsTab({
                       <Field label="廠商 / 工班"><input value={contractDraft.contractor} onChange={(e) => setContractDraft({ ...contractDraft, contractor: e.target.value })} /></Field>
                       <Field label="工程總稱"><input value={contractDraft.name} onChange={(e) => setContractDraft({ ...contractDraft, name: e.target.value })} /></Field>
                       <Field label="發包日期"><input type="date" value={contractDraft.date} onChange={(e) => setContractDraft({ ...contractDraft, date: e.target.value })} /></Field>
-                      <Field label="發包總價"><input type="number" min="0" step="any" value={contractDraft.totalPrice} onChange={(e) => setContractDraft({ ...contractDraft, totalPrice: e.target.value })} /></Field>
+                      <Field label="發包總價（未稅）"><input type="number" min="0" step="any" value={contractDraft.totalPrice} onChange={(e) => setContractDraft({ ...contractDraft, totalPrice: e.target.value })} /></Field>
+                      <ContractTaxField value={contractDraft} onChange={setContractDraft} />
                       <Field label="備註" wide><textarea rows={3} value={contractDraft.note} onChange={(e) => setContractDraft({ ...contractDraft, note: e.target.value })} /></Field>
                     </div>
                     <div style={{ display: "flex", gap: 8 }}>
                       <button type="button" className="wel-btn-primary" onClick={() => saveEditContract(c.id)}>儲存修改</button>
                       <button type="button" className="wel-btn-ghost" onClick={cancelEditContract}>取消</button>
                     </div>
+                  </div>
+                )}
+                {c.applyTax && editingContractId !== c.id && (
+                  <div className="wel-floor-summary-line muted">
+                    未稅 <span className="mono">{fmtMoney(c.totalPrice)}</span> ＋ 營業稅 {c.taxRate}% <span className="mono">{fmtMoney(c.tax)}</span> ＝ 含稅總價 <span className="mono">{fmtMoney(c.gross)}</span>
                   </div>
                 )}
                 {c.note && editingContractId !== c.id && (
@@ -6673,7 +6711,7 @@ function MasterSummaryTab({
     { name: "材料叫貨", rows: orders.map((o) => ({ 日期: o.date, 類別: catById[o.categoryId]?.name || "", 品項: o.itemName, 數量: o.quantity, 單位: o.unit || "", 單價: Number(o.unitPrice) || 0, 金額: Number(o.amount) || 0 })) },
     { name: "領用紀錄", rows: usages.map((u) => ({ 日期: u.date, 品項: u.itemName, 數量: u.quantity, 單位: u.unit || "" })) },
     { name: "人工薪資", rows: laborSummaryByWorker.filter((r) => r.wage > 0).map((r) => ({ 師傅: workerById[r.workerId]?.name || "", 出工天數: r.days, 應付薪資: r.wage })) },
-    { name: "發包項目", rows: contractRows.map((c) => ({ 廠商: c.contractor || "", 工程總稱: c.name, 發包總價: Number(c.totalPrice) || 0, 已領款: c.paid })) },
+    { name: "發包項目", rows: contractRows.map((c) => ({ 廠商: c.contractor || "", 工程總稱: c.name, 未稅總價: Number(c.totalPrice) || 0, 稅額: c.tax, 發包總價含稅: c.gross, 已領款: c.paid })) },
     { name: "發包請款明細", rows: contractItems.map((it) => ({ 日期: it.date, 項目: it.name, 樓層: it.floor || "", 百分比: it.percent === undefined ? "" : it.percent, 金額: Number(it.amount) || 0 })) },
     { name: "發包領款", rows: contractPayments.map((p) => ({ 日期: p.date, 金額: Number(p.amount) || 0, 備註: p.note || "" })) },
     { name: "備註討論", rows: discussionItems.map((d) => ({ 日期: d.date, 項目: d.topic, 是否有結果: d.resolved ? "已有結果" : "尚無結果", 結果: d.result || "" })) },
@@ -6685,7 +6723,7 @@ function MasterSummaryTab({
     ] },
     { title: "2. 我（材料採購）", note: `合計：${fmtMoney(totalCost)}`, headers: ["類別", "金額"], rows: categoryBreakdown.map((c) => [c.name, fmtMoney(c.value)]) },
     { title: "2. 我（人工薪資）", note: `合計：${fmtMoney(laborTotalAllTime)}`, headers: ["師傅", "出工天數", "薪資"], rows: laborSummaryByWorker.filter((r) => r.wage > 0).map((r) => [workerById[r.workerId]?.name || "", fmtNum(r.days), fmtMoney(r.wage)]) },
-    { title: "3. 發包廠商", note: `已領款合計：${fmtMoney(contractorsTotal)}`, headers: ["廠商", "工程總稱", "已領款", "發包總價"], rows: contractRows.map((c) => [c.contractor || "", c.name, fmtMoney(c.paid), fmtMoney(c.totalPrice)]) },
+    { title: "3. 發包廠商", note: `已領款合計：${fmtMoney(contractorsTotal)}`, headers: ["廠商", "工程總稱", "已領款", "發包總價（含稅）"], rows: contractRows.map((c) => [c.contractor || "", c.name, fmtMoney(c.paid), fmtMoney(c.gross)]) },
     { title: "備註討論項目", headers: ["日期", "項目", "是否有結果"], rows: discussionItems.map((d) => [d.date, d.topic, d.resolved ? "已有結果" : "尚無結果"]) },
     { title: "總結", headers: ["項目", "金額"], rows: [["甲方收款", fmtMoney(clientPaidTotal)], ["專案總支出", fmtMoney(projectGrandTotal)], [profitLoss >= 0 ? "毛利" : "虧損", fmtMoney(profitLoss)]] },
   ]);
@@ -6792,7 +6830,7 @@ function MasterSummaryTab({
               <div key={c.id} className="wel-card" style={{ marginBottom: 10 }}>
                 <div className="wel-card-title">
                   {c.name}{c.contractor ? ` · ${c.contractor}` : ""}
-                  <span style={{ marginLeft: "auto", color: "var(--amber)" }}>{fmtMoney(c.paid)} / {fmtMoney(c.totalPrice)}</span>
+                  <span style={{ marginLeft: "auto", color: "var(--amber)" }}>{fmtMoney(c.paid)} / {fmtMoney(c.gross)}{c.applyTax ? "（含稅）" : ""}</span>
                 </div>
                 {c.attendanceDays > 0 && (
                   <div className="wel-floor-summary-line muted">出工 {c.attendanceDays} 天 · 工天人次 {c.attendanceManDays}</div>
