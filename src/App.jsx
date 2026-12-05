@@ -52,7 +52,9 @@ const payDueDate = (p) => (p.payType === "term" ? addDaysStr(p.date, p.days) : p
 const isReceived = (p) => payDueDate(p) <= localToday();
 // 保固款：每筆收款可依比例自動暫扣；實收 ＝ 請款金額 － 保固款。保固款返還那筆（releasesWarranty）不再扣
 const warrantyOf = (p) => (p.releasesWarranty ? 0 : Number(p.warrantyAmount) || 0);
-const netAmt = (p) => (Number(p.amount) || 0) - warrantyOf(p);
+// 其他扣款（清潔費、工地保險費、電梯分攤等，不扣稅）：舊紀錄沒有這個欄位，視為 0
+const deductOf = (p) => (p.releasesWarranty ? 0 : Number(p.deductAmount) || 0);
+const netAmt = (p) => (Number(p.amount) || 0) - warrantyOf(p) - deductOf(p);
 const receivedAmt = (p) => (isReceived(p) ? netAmt(p) : 0);
 
 // ---- 管路類：牌價 × 折數 ÷ 100 ＝ 單價（例：牌價 36.2、折數 158 → 57.196），備註自動寫「牌價36.2折數158」----
@@ -96,12 +98,16 @@ const effectiveUnitPrice = (f, isPipe) => (isPipe && f.useList ? calcListUnit(f.
 const CLAIM_SEND_DEADLINE = 20, CHECK_PICKUP_FROM = 17, CHECK_PICKUP_TO = 20;
 const ymdStr = (y, m, d) => { const t = new Date(y, m - 1, d); return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")}`; };
 // 未稅 → 營業稅 5% → 含稅 → 保留款（含稅的 5%）→ 扣保留款後總請款金額
-const claimAmounts = (untaxed) => {
+const cleanDeductions = (list) => (list || []).map((d) => ({ name: (d.name || "").trim(), amount: Math.round(Number(d.amount) || 0) })).filter((d) => d.amount > 0);
+const claimAmounts = (untaxed, deductionList) => {
   const base = Math.round(Number(untaxed) || 0);
   const tax = Math.round(base * 0.05);
   const gross = base + tax;
   const retention = Math.round(gross * 0.05);
-  return { untaxed: base, tax, gross, retention, net: gross - retention };
+  const deductions = cleanDeductions(deductionList);
+  const deduct = deductions.reduce((a, d) => a + d.amount, 0);
+  const net = gross - retention;
+  return { untaxed: base, tax, gross, retention, net, deductions, deduct, payable: net - deduct };
 };
 const claimRemind = (today) => {
   const [y, m, d] = today.split("-").map(Number);
@@ -900,7 +906,7 @@ export default function WaterElectricLedger() {
   const [contractForm, setContractForm] = useState(emptyContract);
   const emptyPayment = { contractId: "", date: todayStr(), amount: "", note: "" };
   const [paymentForm, setPaymentForm] = useState(emptyPayment);
-  const emptyClientPayment = { date: localToday(), amount: "", item: "", note: "", payType: "cash", days: 30, additionId: "", split: false, amount1: "", payType2: "term", days2: 30, warrantyRate: null, releasesWarranty: false, claimId: "" };
+  const emptyClientPayment = { date: localToday(), amount: "", item: "", note: "", payType: "cash", days: 30, additionId: "", split: false, amount1: "", payType2: "term", days2: 30, warrantyRate: null, releasesWarranty: false, claimId: "", deductAmount: "" };
   const [clientPaymentForm, setClientPaymentForm] = useState(emptyClientPayment);
   const emptyDiscussion = { date: todayStr(), topic: "", note: "", resolved: false, result: "" };
   const [discussionForm, setDiscussionForm] = useState(emptyDiscussion);
@@ -1351,7 +1357,7 @@ export default function WaterElectricLedger() {
   };
 
   // ---- 請款單（期數）：每期一筆，附請款單檔案（Word／PDF），記請款日期 ----
-  const addClientClaim = async ({ period, claimDate, untaxed, note, files }) => {
+  const addClientClaim = async ({ period, claimDate, untaxed, note, files, deductions }) => {
     if (isAllSites) { showToast("請先在左側選擇一個案場，才能新增請款單"); return false; }
     const siteClaims = clientClaimsRef.current.filter((c) => c.siteId === currentSiteId);
     const nextPeriod = siteClaims.reduce((m, c) => Math.max(m, Number(c.period) || 0), 0) + 1;
@@ -1365,6 +1371,8 @@ export default function WaterElectricLedger() {
       metas.push(meta);
     }
     const rec = { id: uid(), siteId: currentSiteId, period: per, claimDate, untaxed: Math.round(Number(untaxed) || 0), note: (note || "").trim(), files: metas };
+    const ded = cleanDeductions(deductions);
+    if (ded.length) rec.deductions = ded;
     const next = [...clientClaimsRef.current, rec];
     setClientClaims(next);
     persistClientClaims(next);
@@ -1728,11 +1736,14 @@ export default function WaterElectricLedger() {
     }
     if (parts.some((pt) => pt.payType === "term" && !(Number(pt.days) > 0))) { showToast("請填寫票據的「天數」"); return; }
     const splitId = parts.length > 1 ? uid() : undefined;
-    const { split, amount1, payType2, days2, payType, days, amount, warrantyRate, releasesWarranty, ...base } = f;
+    const { split, amount1, payType2, days2, payType, days, amount, warrantyRate, releasesWarranty, deductAmount, ...base } = f;
     const rate = releasesWarranty ? 0 : Number(warrantyRate ?? siteById[currentSiteId]?.warrantyRate ?? 0) || 0;
+    const ded = releasesWarranty ? 0 : Math.max(0, Math.round(Number(deductAmount) || 0));
+    if (ded > parts[0].amount - Math.round((parts[0].amount * rate) / 100)) { showToast("其他扣款不能大於（第 1 張）扣保固款後的金額"); return; }
     const recs = parts.map((pt, i) => {
       const rec = { id: uid(), ...base, siteId: currentSiteId, amount: pt.amount, payType: pt.payType, warrantyRate: rate, warrantyAmount: Math.round((pt.amount * rate) / 100) };
       if (releasesWarranty) rec.releasesWarranty = true;
+      if (i === 0 && ded > 0) rec.deductAmount = ded;
       if (pt.payType === "term") rec.days = Number(pt.days);
       if (!rec.additionId) delete rec.additionId;
       if (!rec.claimId) delete rec.claimId;
@@ -1744,7 +1755,7 @@ export default function WaterElectricLedger() {
     persistClientPayments(next);
     setClientPaymentForm(emptyClientPayment);
     const wTotal = recs.reduce((a, r) => a + (r.warrantyAmount || 0), 0);
-    if (wTotal > 0) showToast(`已登記，並自動暫扣保固款 ${fmtMoney(wTotal)}（${rate}%），實收 ${fmtMoney(total - wTotal)}`);
+    if (wTotal > 0 || ded > 0) showToast(`已登記${wTotal > 0 ? `，暫扣保固款 ${fmtMoney(wTotal)}（${rate}%）` : ""}${ded > 0 ? `，其他扣款 ${fmtMoney(ded)}` : ""}，實收 ${fmtMoney(total - wTotal - ded)}`);
     else showToast(recs.length > 1
       ? `已登記一筆款項分成兩張：${recs.map((r) => (r.payType === "term" ? `${r.days} 天票 ${fmtMoney(r.amount)}` : `${payTypeText(r)} ${fmtMoney(r.amount)}`)).join("、")}`
       : recs[0].payType === "term" ? `已登記 ${recs[0].days} 天票，${payDueDate(recs[0])} 到期後自動算入收款` : "已新增甲方收款紀錄");
@@ -2800,7 +2811,7 @@ function SettlementCard({ siteBreakdown, drillData }) {
       contract: { headers: ["發包項目", "廠商", "備註"], list: d.payments, row: (p) => ({ cells: [contractById[p.contractId]?.name || "已刪除項目", contractById[p.contractId]?.contractor || "", p.note || ""], amount: Number(p.amount) || 0 }) },
       other: { headers: ["項目", "廠商", "備註"], list: d.otherExpenses, row: (e) => ({ cells: [e.itemName, e.supplier || "", e.note || ""], amount: Number(e.amount) || 0 }) },
       asset: { headers: ["品名", "數量 × 單價", "發票"], list: d.fixedAssets, row: (f) => ({ cells: [f.name, `${fmtNum(f.quantity)} × ${fmtMoney(f.amount)}`, f.hasInvoice ? "有發票" : "無發票"], amount: (Number(f.amount) || 0) * (Number(f.quantity) || 1) }) },
-      collected: { headers: ["請款項目", "備註"], list: d.clientPayments.filter(isReceived), row: (p) => ({ cells: [p.item || "", [p.payType === "term" || p.payType === "sight" ? `${payTypeText(p)}（${payDueDate(p)} 入帳）` : (p.note || ""), p.releasesWarranty ? "保固款返還" : warrantyOf(p) > 0 ? `請款 ${fmtMoney(p.amount)}、扣保固 ${fmtMoney(warrantyOf(p))}` : ""].filter(Boolean).join("；")], amount: receivedAmt(p) }) },
+      collected: { headers: ["請款項目", "備註"], list: d.clientPayments.filter(isReceived), row: (p) => ({ cells: [p.item || "", [p.payType === "term" || p.payType === "sight" ? `${payTypeText(p)}（${payDueDate(p)} 入帳）` : (p.note || ""), p.releasesWarranty ? "保固款返還" : warrantyOf(p) > 0 || deductOf(p) > 0 ? `請款 ${fmtMoney(p.amount)}、扣保固 ${fmtMoney(warrantyOf(p))}${deductOf(p) > 0 ? `、其他扣款 ${fmtMoney(deductOf(p))}` : ""}` : ""].filter(Boolean).join("；")], amount: receivedAmt(p) }) },
       capital: { headers: ["備註"], list: d.capitalContributions, row: (c) => ({ cells: [c.note || ""], amount: Number(c.amount) || 0 }) },
     };
     const def = defs[kind];
@@ -5896,13 +5907,32 @@ function ClientScheduleImport({ hasExcel, currentTotal, onConfirm, onClose }) {
   );
 }
 
+// 請款單的扣款明細（清潔費、保險費、電梯分攤等；扣款不另計稅）
+function DeductionsEditor({ rows, onChange }) {
+  const list = rows || [];
+  const set = (i, patch) => onChange(list.map((r, k) => (k === i ? { ...r, ...patch } : r)));
+  return (
+    <div style={{ display: "grid", gap: 6, marginBottom: 10 }}>
+      <span className="muted" style={{ fontSize: 12 }}>本期扣款（選填，扣款不加稅）</span>
+      {list.map((r, i) => (
+        <div key={i} style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <input style={{ flex: "2 1 180px" }} placeholder="扣款項目，例：清潔費 0.2%" value={r.name} onChange={(e) => set(i, { name: e.target.value })} />
+          <input style={{ flex: "1 1 110px" }} type="number" min="0" step="any" placeholder="金額" value={r.amount} onChange={(e) => set(i, { amount: e.target.value })} />
+          <button type="button" className="wel-icon-btn" title="移除這項扣款" onClick={() => onChange(list.filter((_, k) => k !== i))}><X size={13} /></button>
+        </div>
+      ))}
+      <div><button type="button" className="wel-btn-ghost" onClick={() => onChange([...list, { name: "", amount: "" }])}><Plus size={13} /> 加一項扣款</button></div>
+    </div>
+  );
+}
+
 // 請款單（期數）：每期一張請款單（Word／PDF）＋請款日期；並提醒每月 17～20 日領票、20 日前送請款單
 function ClientClaimsPanel({ claims, payments, isAllSites, addClaim, updateClaim, deleteClaim, addFiles, removeFile, openFile, payForClaim, showToast }) {
   const today = localToday();
   const rm = useMemo(() => claimRemind(today), [today]);
   const sorted = useMemo(() => claims.slice().sort((a, b) => (Number(a.period) || 0) - (Number(b.period) || 0)), [claims]);
   const nextPeriod = sorted.reduce((m, c) => Math.max(m, Number(c.period) || 0), 0) + 1;
-  const [form, setForm] = useState({ period: "", claimDate: today, untaxed: "", note: "", files: [] });
+  const [form, setForm] = useState({ period: "", claimDate: today, untaxed: "", note: "", files: [], deductions: [] });
   const [fileKey, setFileKey] = useState(0);
   const [busy, setBusy] = useState(false);
   const [editId, setEditId] = useState(null);
@@ -5911,13 +5941,13 @@ function ClientClaimsPanel({ claims, payments, isAllSites, addClaim, updateClaim
   const latestId = sorted.length ? sorted[sorted.length - 1].id : null;
   const isOpenClaim = (id) => (openMap[id] !== undefined ? openMap[id] : id === latestId);
   const setAllOpen = (v) => setOpenMap(Object.fromEntries(sorted.map((c) => [c.id, v])));
-  const am = claimAmounts(form.untaxed);
+  const am = claimAmounts(form.untaxed, form.deductions);
   const submit = async () => {
     if (!(Number(form.untaxed) > 0)) { showToast("請填寫「本期請款金額（未稅）」"); return; }
     setBusy(true);
     const ok = await addClaim({ ...form, period: form.period || nextPeriod });
     setBusy(false);
-    if (ok) { setForm({ period: "", claimDate: localToday(), untaxed: "", note: "", files: [] }); setFileKey((k) => k + 1); }
+    if (ok) { setForm({ period: "", claimDate: localToday(), untaxed: "", note: "", files: [], deductions: [] }); setFileKey((k) => k + 1); }
   };
   const sendState = rm.sendLeft === 0 ? { text: "今天就是送請款單的截止日（每月 20 日）", warn: true } : rm.sendLeft <= 3 ? { text: `距離送請款單截止（${rm.sendDate}）只剩 ${rm.sendLeft} 天`, warn: true } : { text: `下次送請款單截止：${rm.sendDate}（${rm.sendLeft} 天後）`, warn: false };
   const pickText = rm.pickState === "now" ? (rm.pickEndLeft === 0 ? "今天是本月領票的最後一天（17～20 日）" : `現在是領票時間（${rm.pickFrom.slice(5)}～${rm.pickTo.slice(5)}），還有 ${rm.pickEndLeft} 天`) : `下次領票時間：${rm.pickFrom}～${rm.pickTo.slice(5)}（${rm.pickLeft} 天後開始）`;
@@ -5938,7 +5968,7 @@ function ClientClaimsPanel({ claims, payments, isAllSites, addClaim, updateClaim
       )}
       {sorted.length === 0 && <Empty text="尚未新增請款單" />}
       {sorted.map((c) => {
-        const am2 = claimAmounts(c.untaxed);
+        const am2 = claimAmounts(c.untaxed, c.deductions);
         const linked = payments.filter((x) => x.claimId === c.id);
         const inTime = dayOf(c.claimDate) <= CLAIM_SEND_DEADLINE;
         const isEdit = editId === c.id && draft;
@@ -5953,9 +5983,9 @@ function ClientClaimsPanel({ claims, payments, isAllSites, addClaim, updateClaim
               </button>
               <span className="mono">請款日期 {c.claimDate}</span>
               <span className="wel-chip" style={{ color: inTime ? "var(--green)" : "var(--amber)" }}>{inTime ? `✓ ${c.claimDate.slice(5, 7)} 月 20 日前送出` : `已逾 ${c.claimDate.slice(5, 7)} 月 20 日，算下個月的票`}</span>
-              {!open && <span className="mono muted" style={{ fontSize: 12.5 }}>總請款 <b style={{ color: "var(--teal)" }}>{fmtMoney(am2.net)}</b>　{(c.files || []).length} 個檔案　{linked.length > 0 ? "已登記收款" : "未登記收款"}</span>}
+              {!open && <span className="mono muted" style={{ fontSize: 12.5 }}>總請款 <b style={{ color: "var(--teal)" }}>{fmtMoney(am2.payable)}</b>　{(c.files || []).length} 個檔案　{linked.length > 0 ? "已登記收款" : "未登記收款"}</span>}
               <span style={{ flex: 1 }} />
-              {!isAllSites && !isEdit && <button type="button" className="wel-btn-ghost" onClick={() => { setOpenMap({ ...openMap, [c.id]: true }); setEditId(c.id); setDraft({ period: c.period, claimDate: c.claimDate, untaxed: c.untaxed, note: c.note || "" }); }}><Pencil size={13} /> 編輯</button>}
+              {!isAllSites && !isEdit && <button type="button" className="wel-btn-ghost" onClick={() => { setOpenMap({ ...openMap, [c.id]: true }); setEditId(c.id); setDraft({ period: c.period, claimDate: c.claimDate, untaxed: c.untaxed, note: c.note || "", deductions: c.deductions || [] }); }}><Pencil size={13} /> 編輯</button>}
               {!isAllSites && <button type="button" className="wel-icon-btn" title="刪除這期請款單" onClick={() => deleteClaim(c.id)}><Trash2 size={14} /></button>}
             </div>
             {open && (<>
@@ -5967,11 +5997,12 @@ function ClientClaimsPanel({ claims, payments, isAllSites, addClaim, updateClaim
                   <Field label="本期請款金額（未稅）"><input type="number" min="0" step="any" value={draft.untaxed} onChange={(e) => setDraft({ ...draft, untaxed: e.target.value })} /></Field>
                   <Field label="備註" wide><input value={draft.note} onChange={(e) => setDraft({ ...draft, note: e.target.value })} /></Field>
                 </div>
+                <DeductionsEditor rows={draft.deductions} onChange={(v) => setDraft({ ...draft, deductions: v })} />
                 <div style={{ display: "flex", gap: 8 }}>
                   <button type="button" className="wel-btn-primary" onClick={() => {
                     const per = Number(draft.period) || c.period;
                     if (claims.some((x) => x.id !== c.id && Number(x.period) === per)) { showToast(`第 ${per} 期已經存在`); return; }
-                    updateClaim(c.id, { period: per, claimDate: draft.claimDate || c.claimDate, untaxed: Math.round(Number(draft.untaxed) || 0), note: draft.note.trim() });
+                    updateClaim(c.id, { period: per, claimDate: draft.claimDate || c.claimDate, untaxed: Math.round(Number(draft.untaxed) || 0), note: draft.note.trim(), deductions: cleanDeductions(draft.deductions) });
                     setEditId(null); setDraft(null);
                   }}>儲存修改</button>
                   <button type="button" className="wel-btn-ghost" onClick={() => { setEditId(null); setDraft(null); }}>取消</button>
@@ -5983,7 +6014,11 @@ function ClientClaimsPanel({ claims, payments, isAllSites, addClaim, updateClaim
                 <div className="wel-labor-stat"><span>營業稅 5%</span><b>{fmtMoney(am2.tax)}</b></div>
                 <div className="wel-labor-stat"><span>含稅金額</span><b>{fmtMoney(am2.gross)}</b></div>
                 <div className="wel-labor-stat"><span>保留款（含稅 5%）</span><b style={{ color: "var(--amber)" }}>－{fmtMoney(am2.retention)}</b></div>
-                <div className="wel-labor-stat"><span>扣除保留款後總請款金額</span><b style={{ color: "var(--teal)" }}>{fmtMoney(am2.net)}</b></div>
+                <div className="wel-labor-stat"><span>{am2.deduct > 0 ? "扣除保留款後金額" : "扣除保留款後總請款金額"}</span><b style={{ color: "var(--teal)" }}>{fmtMoney(am2.net)}</b></div>
+                {am2.deductions.map((d, i) => (
+                  <div key={i} className="wel-labor-stat"><span>扣款：{d.name || "其他"}</span><b style={{ color: "var(--amber)" }}>－{fmtMoney(d.amount)}</b></div>
+                ))}
+                {am2.deduct > 0 && <div className="wel-labor-stat"><span>扣款後總請款金額</span><b style={{ color: "var(--teal)" }}>{fmtMoney(am2.payable)}</b></div>}
               </div>
             )}
             {c.note && !isEdit && <div className="muted" style={{ fontSize: 12.5, marginTop: 6 }}>{c.note}</div>}
@@ -6007,7 +6042,7 @@ function ClientClaimsPanel({ claims, payments, isAllSites, addClaim, updateClaim
               {linked.length > 0
                 ? <span className="muted">已登記收款：{linked.map((x) => `${x.date}　請款 ${fmtMoney(x.amount)}、實收 ${fmtMoney(netAmt(x))}（${isReceived(x) ? "已入帳" : `${payDueDate(x)} 入帳`}）`).join("；")}</span>
                 : <span className="muted">這期還沒登記收款</span>}
-              {!isAllSites && linked.length === 0 && <button type="button" className="wel-btn-ghost" onClick={() => payForClaim(c, am2)}><Banknote size={13} /> 登記這期收款（帶入含稅金額、保留款 5%）</button>}
+              {!isAllSites && linked.length === 0 && <button type="button" className="wel-btn-ghost" onClick={() => payForClaim(c, am2)}><Banknote size={13} /> 登記這期收款（帶入含稅金額、保留款 5%{am2.deduct > 0 ? "、扣款" : ""}）</button>}
             </div>
             </>)}
           </div>
@@ -6021,13 +6056,14 @@ function ClientClaimsPanel({ claims, payments, isAllSites, addClaim, updateClaim
           <Field label="請款日期"><input type="date" value={form.claimDate} onChange={(e) => setForm({ ...form, claimDate: e.target.value })} /></Field>
           <Field label="本期請款金額（未稅）">
             <input type="number" min="0" step="any" value={form.untaxed} onChange={(e) => setForm({ ...form, untaxed: e.target.value })} />
-            {am.untaxed > 0 && <div className="muted mono" style={{ fontSize: 11.5, marginTop: 3 }}>稅 {fmtMoney(am.tax)}、含稅 {fmtMoney(am.gross)}、保留款 {fmtMoney(am.retention)}，總請款 {fmtMoney(am.net)}</div>}
+            {am.untaxed > 0 && <div className="muted mono" style={{ fontSize: 11.5, marginTop: 3 }}>稅 {fmtMoney(am.tax)}、含稅 {fmtMoney(am.gross)}、保留款 {fmtMoney(am.retention)}{am.deduct > 0 ? `、扣款 ${fmtMoney(am.deduct)}` : ""}，總請款 {fmtMoney(am.payable)}</div>}
           </Field>
           <Field label="請款單檔案（Word／PDF，可多選）" wide>
             <input key={fileKey} type="file" multiple onChange={(e) => setForm({ ...form, files: Array.from(e.target.files || []) })} />
           </Field>
           <Field label="備註" wide><input placeholder="選填，例：地下室筏基樓版澆置完成＋施工圖一半" value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} /></Field>
         </div>
+        <DeductionsEditor rows={form.deductions} onChange={(v) => setForm({ ...form, deductions: v })} />
         <button type="button" className="wel-btn-primary" disabled={busy} onClick={submit}><Plus size={15} /> {busy ? "上傳中…" : "新增請款單"}</button>
       </div>
     </div>
@@ -6049,7 +6085,7 @@ function ClientPaymentsTab({
   const [schedOpen, setSchedOpen] = useState(false);
   const [expandedPaymentId, setExpandedPaymentId] = useState(null);
   const [paymentDraft, setPaymentDraft] = useState(null);
-  const startEditPayment = (p) => { setExpandedPaymentId(p.id); setPaymentDraft({ date: p.date, item: p.item || "", amount: p.amount, note: p.note || "", payType: p.payType || "cash", days: p.days ?? 30, additionId: p.additionId || "", warrantyRate: p.warrantyRate ?? 0, releasesWarranty: !!p.releasesWarranty }); };
+  const startEditPayment = (p) => { setExpandedPaymentId(p.id); setPaymentDraft({ date: p.date, item: p.item || "", amount: p.amount, note: p.note || "", payType: p.payType || "cash", days: p.days ?? 30, additionId: p.additionId || "", warrantyRate: p.warrantyRate ?? 0, releasesWarranty: !!p.releasesWarranty, deductAmount: p.deductAmount ?? "" }); };
   const cancelEditPayment = () => { setExpandedPaymentId(null); setPaymentDraft(null); };
   const saveEditPayment = (id) => {
     if (paymentDraft.payType === "term" && !(Number(paymentDraft.days) > 0)) { showToast("請填寫票據的「天數」"); return; }
@@ -6058,6 +6094,7 @@ function ClientPaymentsTab({
     updateClientPayment(id, {
       ...paymentDraft, amount: amt, warrantyRate: rate, warrantyAmount: Math.round((amt * rate) / 100),
       releasesWarranty: paymentDraft.releasesWarranty || undefined,
+      deductAmount: paymentDraft.releasesWarranty ? undefined : Math.max(0, Math.round(Number(paymentDraft.deductAmount) || 0)) || undefined,
       days: paymentDraft.payType === "term" ? Number(paymentDraft.days) : undefined,
       additionId: paymentDraft.additionId || undefined,
     });
@@ -6075,16 +6112,17 @@ function ClientPaymentsTab({
   const formRate = clientPaymentForm.releasesWarranty ? 0 : Number(clientPaymentForm.warrantyRate ?? siteWarrantyRate) || 0;
   const formAmount = Number(clientPaymentForm.amount) || 0;
   const formWarranty = Math.round((formAmount * formRate) / 100);
+  const formDeduct = clientPaymentForm.releasesWarranty ? 0 : Math.max(0, Math.round(Number(clientPaymentForm.deductAmount) || 0));
   const additionTotal = additions.reduce((s, a) => s + (Number(a.amount) || 0), 0);
   const sortedClientPayments = useMemo(() => clientPayments.slice().sort((a, b) => (a.date < b.date ? 1 : -1)), [clientPayments]);
   const handleExportExcel = () => exportExcel("甲方收款", [
-    { name: "收款紀錄", rows: clientPayments.map((p) => ({ 日期: p.date, 請款項目: p.item || "", 收款方式: payTypeText(p), 入帳日: payDueDate(p), 狀態: isReceived(p) ? "已入帳" : "未到期", 請款金額: Number(p.amount) || 0, "保固款比例（%）": p.releasesWarranty ? "返還" : (p.warrantyRate ?? 0), 扣保固款: warrantyOf(p), 實收: netAmt(p), 備註: p.note || "" })) },
+    { name: "收款紀錄", rows: clientPayments.map((p) => ({ 日期: p.date, 請款項目: p.item || "", 收款方式: payTypeText(p), 入帳日: payDueDate(p), 狀態: isReceived(p) ? "已入帳" : "未到期", 請款金額: Number(p.amount) || 0, "保固款比例（%）": p.releasesWarranty ? "返還" : (p.warrantyRate ?? 0), 扣保固款: warrantyOf(p), 其他扣款: deductOf(p), 實收: netAmt(p), 備註: p.note || "" })) },
     { name: "追加款項", rows: additions.map((a) => ({ 日期: a.date, 項目: a.name, 追加金額: Number(a.amount) || 0, 已收: clientPayments.filter((p) => p.additionId === a.id).reduce((x, p) => x + (isReceived(p) ? Number(p.amount) || 0 : 0), 0), 備註: a.note || "" })) },
     { name: "樓層請款項目", rows: floorItems.map((f) => ({ 日期: f.date, 項目: f.itemName, 樓層: f.floor || "", 百分比: f.percent === undefined ? "" : f.percent, 金額: Number(f.amount) || 0 })) },
   ]);
   const handleExportWord = () => exportWord("甲方收款", "甲方清款紀錄", [
     { title: "收款摘要", headers: ["項目", "金額"], rows: [["甲方累計收款", fmtMoney(clientPaidTotal)], ["專案總支出", fmtMoney(projectGrandTotal)], [profitLoss >= 0 ? "毛利" : "虧損", fmtMoney(profitLoss)]] },
-    { title: "收款紀錄", headers: ["日期", "請款項目", "方式", "入帳日", "狀態", "請款金額", "扣保固款", "實收", "備註"], rows: clientPayments.map((p) => [p.date, p.item || "", payTypeText(p), payDueDate(p), isReceived(p) ? "已入帳" : "未到期", fmtMoney(p.amount), warrantyOf(p) ? fmtMoney(warrantyOf(p)) : "—", fmtMoney(netAmt(p)), p.note || ""]) },
+    { title: "收款紀錄", headers: ["日期", "請款項目", "方式", "入帳日", "狀態", "請款金額", "扣保固款", "其他扣款", "實收", "備註"], rows: clientPayments.map((p) => [p.date, p.item || "", payTypeText(p), payDueDate(p), isReceived(p) ? "已入帳" : "未到期", fmtMoney(p.amount), warrantyOf(p) ? fmtMoney(warrantyOf(p)) : "—", deductOf(p) ? fmtMoney(deductOf(p)) : "—", fmtMoney(netAmt(p)), p.note || ""]) },
     { title: "追加款項", headers: ["日期", "項目", "追加金額", "已收", "備註"], rows: additions.map((a) => [a.date, a.name, fmtMoney(a.amount), fmtMoney(clientPayments.filter((p) => p.additionId === a.id).reduce((x, p) => x + (isReceived(p) ? Number(p.amount) || 0 : 0), 0)), a.note || ""]) },
     { title: "樓層請款項目", headers: ["日期", "項目", "樓層", "百分比", "金額"], rows: floorItems.map((f) => [f.date, f.itemName, f.floor || "—", f.percent === undefined ? "—" : `${f.percent}%`, fmtMoney(f.amount)]) },
   ]);
@@ -6127,7 +6165,7 @@ function ClientPaymentsTab({
                 <span>{p.item || "（未填項目）"}</span>
                 <span className="muted">{payTypeText(p)}</span>
                 <b className="mono" style={{ color: "var(--amber)" }}>{fmtMoney(netAmt(p))}</b>
-                {warrantyOf(p) > 0 && <span className="muted">（請款 {fmtMoney(p.amount)}，扣保固 {fmtMoney(warrantyOf(p))}）</span>}
+                {(warrantyOf(p) > 0 || deductOf(p) > 0) && <span className="muted">（請款 {fmtMoney(p.amount)}，扣保固 {fmtMoney(warrantyOf(p))}{deductOf(p) > 0 ? `、其他扣款 ${fmtMoney(deductOf(p))}` : ""}）</span>}
               </div>
             ))}
           </div>
@@ -6138,7 +6176,7 @@ function ClientPaymentsTab({
         claims={claims} payments={clientPayments} isAllSites={isAllSites}
         addClaim={addClientClaim} updateClaim={updateClientClaim} deleteClaim={deleteClientClaim}
         addFiles={addClaimFiles} removeFile={removeClaimFile} openFile={openClaimFile} showToast={showToast}
-        payForClaim={(c, am) => { setClientPaymentForm({ ...clientPaymentForm, item: `第${c.period}期請款`, amount: am.gross, warrantyRate: 5, releasesWarranty: false, additionId: "", claimId: c.id, note: clientPaymentForm.note }); setTimeout(() => document.getElementById("wel-client-form")?.scrollIntoView({ behavior: "smooth", block: "start" }), 50); }}
+        payForClaim={(c, am) => { setClientPaymentForm({ ...clientPaymentForm, item: `第${c.period}期請款`, amount: am.gross, warrantyRate: 5, deductAmount: am.deduct || "", releasesWarranty: false, additionId: "", claimId: c.id, note: clientPaymentForm.note }); setTimeout(() => document.getElementById("wel-client-form")?.scrollIntoView({ behavior: "smooth", block: "start" }), 50); }}
       />
 
       <div className="wel-card" style={{ marginBottom: 12 }}>
@@ -6159,7 +6197,7 @@ function ClientPaymentsTab({
         </div>
         {!isAllSites && warrantyStats.held > 0 && (
           <button type="button" className="wel-btn-ghost" style={{ marginTop: 10 }}
-            onClick={() => { setClientPaymentForm({ ...clientPaymentForm, item: "保固款返還", amount: warrantyStats.held, releasesWarranty: true, warrantyRate: 0, additionId: "" }); document.getElementById("wel-client-form")?.scrollIntoView({ behavior: "smooth", block: "start" }); }}>
+            onClick={() => { setClientPaymentForm({ ...clientPaymentForm, item: "保固款返還", amount: warrantyStats.held, releasesWarranty: true, warrantyRate: 0, additionId: "", claimId: "", deductAmount: "" }); document.getElementById("wel-client-form")?.scrollIntoView({ behavior: "smooth", block: "start" }); }}>
             <Banknote size={13} /> 登記保固款返還（把留著的 {fmtMoney(warrantyStats.held)} 帶到收款表單）
           </button>
         )}
@@ -6168,7 +6206,7 @@ function ClientPaymentsTab({
       <ClientAdditionsPanel
         additions={additions} clientPayments={clientPayments} siteTotalPrice={siteTotalPrice} additionTotal={additionTotal} isAllSites={isAllSites}
         addAddition={addClientAddition} updateAddition={updateClientAddition} deleteAddition={deleteClientAddition}
-        payFor={(a, outstanding) => { setClientPaymentForm({ ...clientPaymentForm, item: `追加：${a.name}`, amount: outstanding > 0 ? outstanding : "", additionId: a.id }); window.scrollTo({ top: document.getElementById("wel-client-form")?.offsetTop ? document.getElementById("wel-client-form").offsetTop - 20 : 0, behavior: "smooth" }); }}
+        payFor={(a, outstanding) => { setClientPaymentForm({ ...clientPaymentForm, item: `追加：${a.name}`, amount: outstanding > 0 ? outstanding : "", additionId: a.id, claimId: "", deductAmount: "" }); window.scrollTo({ top: document.getElementById("wel-client-form")?.offsetTop ? document.getElementById("wel-client-form").offsetTop - 20 : 0, behavior: "smooth" }); }}
       />
 
       {/* New collection entry */}
@@ -6209,11 +6247,17 @@ function ClientPaymentsTab({
                   {WARRANTY_RATES.map((r) => <option key={r} value={r}>{r === 0 ? "不扣" : `${r}%`}</option>)}
                 </select>
                 <div className="muted mono" style={{ fontSize: 11.5, marginTop: 3 }}>
-                  {formRate > 0 && formAmount > 0 ? `扣保固款 ${fmtMoney(formWarranty)}（${formRate}%），實收 ${fmtMoney(formAmount - formWarranty)}` : formRate > 0 ? `會自動扣 ${formRate}%` : "這筆不扣保固款"}
+                  {formRate > 0 && formAmount > 0 ? `扣保固款 ${fmtMoney(formWarranty)}（${formRate}%）${formDeduct > 0 ? `、其他扣款 ${fmtMoney(formDeduct)}` : ""}，實收 ${fmtMoney(formAmount - formWarranty - formDeduct)}` : formRate > 0 ? `會自動扣 ${formRate}%` : "這筆不扣保固款"}
                 </div>
               </>
             )}
           </Field>
+          {!clientPaymentForm.releasesWarranty && (
+            <Field label="其他扣款（清潔費、保險費等，選填）">
+              <input type="number" min="0" step="any" placeholder="0" value={clientPaymentForm.deductAmount || ""} onChange={(e) => setClientPaymentForm({ ...clientPaymentForm, deductAmount: e.target.value })} />
+              {formDeduct > 0 && <div className="muted mono" style={{ fontSize: 11.5, marginTop: 3 }}>實收 {fmtMoney(formAmount - formWarranty - formDeduct)}{clientPaymentForm.split ? "（扣款算在第 1 張）" : ""}</div>}
+            </Field>
+          )}
           <Field label={clientPaymentForm.split ? "票期滾輪①（第 1 張）" : "票期滾輪"}>
             <TermSelect payType={clientPaymentForm.payType} days={clientPaymentForm.days} baseDate={clientPaymentForm.date}
               onChange={(v) => setClientPaymentForm({ ...clientPaymentForm, ...v })} />
@@ -6280,7 +6324,7 @@ function ClientPaymentsTab({
                 </td>
                 <td className="muted">{payTypeText(p)}</td>
                 <td className="right mono">{fmtMoney(p.amount)}</td>
-                <td className="right mono muted">{p.releasesWarranty ? "返還" : warrantyOf(p) > 0 ? `${fmtMoney(warrantyOf(p))}（${p.warrantyRate}%）` : "—"}</td>
+                <td className="right mono muted">{p.releasesWarranty ? "返還" : warrantyOf(p) > 0 ? `${fmtMoney(warrantyOf(p))}（${p.warrantyRate}%）` : "—"}{deductOf(p) > 0 && <div style={{ fontSize: 11.5 }}>另扣款 {fmtMoney(deductOf(p))}</div>}</td>
                 <td className="right mono strong" style={{ color: isReceived(p) ? "var(--teal)" : "var(--amber)" }}>{fmtMoney(netAmt(p))}</td>
                 <td>{(() => { const st = statusOf(p); return <span className={st.ok ? "wel-chip-info" : "wel-chip"} style={st.ok ? undefined : { color: "var(--amber)" }}>{st.text}</span>; })()}</td>
                 <td className="muted">{p.note || "—"}</td>
@@ -6310,6 +6354,11 @@ function ClientPaymentsTab({
                               {WARRANTY_RATES.map((r) => <option key={r} value={r}>{r === 0 ? "不扣" : `${r}%`}</option>)}
                             </select>
                             <div className="muted mono" style={{ fontSize: 11.5, marginTop: 3 }}>扣 {fmtMoney(Math.round(((Number(paymentDraft.amount) || 0) * (Number(paymentDraft.warrantyRate) || 0)) / 100))}</div>
+                          </Field>
+                        )}
+                        {!paymentDraft.releasesWarranty && (
+                          <Field label="其他扣款（選填）">
+                            <input type="number" min="0" step="any" placeholder="0" value={paymentDraft.deductAmount} onChange={(e) => setPaymentDraft({ ...paymentDraft, deductAmount: e.target.value })} />
                           </Field>
                         )}
                         {additions.length > 0 && (
