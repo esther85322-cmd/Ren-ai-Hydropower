@@ -118,6 +118,16 @@ const claimRemind = (today) => {
   else { pickFrom = ymdStr(y, m + 1, CHECK_PICKUP_FROM); pickTo = ymdStr(y, m + 1, CHECK_PICKUP_TO); }
   return { sendDate, sendLeft: daysBetween(today, sendDate), pickState, pickFrom, pickTo, pickLeft: daysBetween(today, pickFrom), pickEndLeft: daysBetween(today, pickTo) };
 };
+// 師傅出工補貼（例：油錢）：加在當天工資上。舊紀錄沒有這個欄位，視為 0
+const ALLOWANCE_TYPES = ["油錢", "餐費", "其他"];
+const allowanceOf = (l) => Number(l.allowance) || 0;
+const logPay = (l, rate) => (Number(l.days) || 0) * rate + allowanceOf(l);
+const allowanceText = (l) => (allowanceOf(l) > 0 ? `${l.allowanceType || "補貼"} ${fmtMoney(allowanceOf(l))}` : "");
+// 存檔前整理：沒填金額就不留補貼欄位
+const withAllowance = (rec) => {
+  const amt = Math.max(0, Math.round(Number(rec.allowance) || 0));
+  return { ...rec, allowance: amt || undefined, allowanceType: amt ? rec.allowanceType || "其他" : undefined };
+};
 const WARRANTY_RATES = Array.from({ length: 11 }, (_, i) => i);
 const payTypeText = (p) => (p.payType === "term" ? `${Number(p.days) || 0} 天票` : p.payType === "sight" ? "即期票" : "匯款／現金");
 // 發包總價存的是未稅價；有勾「加營業稅」的項目另外加稅（四捨五入到元）。舊資料沒有這個欄位，視為不加稅
@@ -787,7 +797,7 @@ export default function WaterElectricLedger() {
   );
 
   const laborTotalAllTime = useMemo(
-    () => siteWorkLogsAll.reduce((s, l) => s + (Number(l.days) || 0) * workLogRate(l), 0),
+    () => siteWorkLogsAll.reduce((s, l) => s + logPay(l, workLogRate(l)), 0),
     [siteWorkLogsAll, workLogRate]
   );
 
@@ -804,7 +814,7 @@ export default function WaterElectricLedger() {
     rangeFilteredLogs.forEach((l) => {
       if (!map[l.workerId]) map[l.workerId] = { workerId: l.workerId, days: 0, wage: 0 };
       map[l.workerId].days += Number(l.days) || 0;
-      map[l.workerId].wage += (Number(l.days) || 0) * workLogRate(l);
+      map[l.workerId].wage += logPay(l, workLogRate(l));
     });
     return workers
       .map((w) => map[w.id] || { workerId: w.id, days: 0, wage: 0 })
@@ -878,7 +888,7 @@ export default function WaterElectricLedger() {
     // 紀錄所屬的案場已被刪除時，獨立列成一列，避免總數對不起來
     const bucket = (siteId) => map[siteId] || map.__orphan || (map.__orphan = blank("__orphan", "（已刪除案場的紀錄）"));
     orders.forEach((o) => { bucket(o.siteId).material += Number(o.amount) || 0; });
-    workLogs.forEach((l) => { bucket(l.siteId).labor += (Number(l.days) || 0) * workLogRate(l); });
+    workLogs.forEach((l) => { bucket(l.siteId).labor += logPay(l, workLogRate(l)); });
     payments.forEach((p) => { bucket(p.siteId).contract += Number(p.amount) || 0; });
     clientPayments.forEach((p) => {
       const b = bucket(p.siteId);
@@ -900,7 +910,7 @@ export default function WaterElectricLedger() {
   const [orderForm, setOrderForm] = useState(emptyOrder);
   const [newCatName, setNewCatName] = useState("");
   const [newWorker, setNewWorker] = useState({ name: "", dailyRate: "" });
-  const emptyWorkLog = { workerId: "", date: todayStr(), days: 1, note: "", dailyRate: "" };
+  const emptyWorkLog = { workerId: "", date: todayStr(), days: 1, note: "", dailyRate: "", allowanceType: "", allowance: "" };
   const [workLogForm, setWorkLogForm] = useState(emptyWorkLog);
   const emptyContract = { name: "", contractor: "", totalPrice: "", date: todayStr(), note: "", applyTax: false, taxRate: 5 };
   const [contractForm, setContractForm] = useState(emptyContract);
@@ -1208,10 +1218,10 @@ export default function WaterElectricLedger() {
       showToast("請選擇「師傅」並填寫「出工天數」後再新增出工紀錄");
       return;
     }
-    const rec = {
+    const rec = withAllowance({
       id: uid(), ...workLogForm, siteId: currentSiteId, days: Number(workLogForm.days),
       dailyRate: Number(workLogForm.dailyRate) || Number(workers.find((w) => w.id === workLogForm.workerId)?.dailyRate) || 0,
-    };
+    });
     const next = [rec, ...workLogs];
     setWorkLogs(next);
     persistWorkLogs(next);
@@ -2807,7 +2817,7 @@ function SettlementCard({ siteBreakdown, drillData }) {
     d.contracts.forEach((c) => (contractById[c.id] = c));
     const defs = {
       material: { headers: ["類別", "品項", "數量 × 單價", "廠商"], list: d.orders, row: (o) => ({ cells: [d.catById[o.categoryId]?.name || "未分類", o.itemName, `${fmtNum(o.quantity)} ${o.unit || ""} × ${fmtMoney(o.unitPrice)}`, o.supplier || ""], amount: Number(o.amount) || 0 }) },
-      labor: { headers: ["師傅", "天數 × 日薪", "備註"], list: d.workLogs, row: (l) => ({ cells: [d.workerById[l.workerId]?.name || "已刪除師傅", `${fmtNum(l.days)} 天 × ${fmtMoney(d.workLogRate(l))}`, l.note || ""], amount: (Number(l.days) || 0) * d.workLogRate(l) }) },
+      labor: { headers: ["師傅", "天數 × 日薪", "備註"], list: d.workLogs, row: (l) => ({ cells: [d.workerById[l.workerId]?.name || "已刪除師傅", `${fmtNum(l.days)} 天 × ${fmtMoney(d.workLogRate(l))}${allowanceOf(l) > 0 ? ` ＋ ${allowanceText(l)}` : ""}`, l.note || ""], amount: logPay(l, d.workLogRate(l)) }) },
       contract: { headers: ["發包項目", "廠商", "備註"], list: d.payments, row: (p) => ({ cells: [contractById[p.contractId]?.name || "已刪除項目", contractById[p.contractId]?.contractor || "", p.note || ""], amount: Number(p.amount) || 0 }) },
       other: { headers: ["項目", "廠商", "備註"], list: d.otherExpenses, row: (e) => ({ cells: [e.itemName, e.supplier || "", e.note || ""], amount: Number(e.amount) || 0 }) },
       asset: { headers: ["品名", "數量 × 單價", "發票"], list: d.fixedAssets, row: (f) => ({ cells: [f.name, `${fmtNum(f.quantity)} × ${fmtMoney(f.amount)}`, f.hasInvoice ? "有發票" : "無發票"], amount: (Number(f.amount) || 0) * (Number(f.quantity) || 1) }) },
@@ -3914,9 +3924,9 @@ function LaborTab({
   const rateOf = (l) => Number(l.dailyRate ?? workerById[l.workerId]?.dailyRate) || 0;
   const [editingLogId, setEditingLogId] = useState(null);
   const [logDraft, setLogDraft] = useState(null);
-  const startEditLog = (l) => { setEditingLogId(l.id); setLogDraft({ date: l.date, days: l.days, note: l.note || "", dailyRate: l.dailyRate ?? workerById[l.workerId]?.dailyRate ?? "" }); };
+  const startEditLog = (l) => { setEditingLogId(l.id); setLogDraft({ date: l.date, days: l.days, note: l.note || "", dailyRate: l.dailyRate ?? workerById[l.workerId]?.dailyRate ?? "", allowanceType: l.allowanceType || "", allowance: l.allowance ?? "" }); };
   const cancelEditLog = () => { setEditingLogId(null); setLogDraft(null); };
-  const saveEditLog = (id) => { updateWorkLog(id, { ...logDraft, days: Number(logDraft.days) || 0, dailyRate: Number(logDraft.dailyRate) || 0 }); setEditingLogId(null); setLogDraft(null); };
+  const saveEditLog = (id) => { updateWorkLog(id, withAllowance({ ...logDraft, days: Number(logDraft.days) || 0, dailyRate: Number(logDraft.dailyRate) || 0 })); setEditingLogId(null); setLogDraft(null); };
   const [editingAttendId, setEditingAttendId] = useState(null);
   const [attendDraft, setAttendDraft] = useState(null);
   const startEditAttend = (l) => { setEditingAttendId(l.id); setAttendDraft({ date: l.date, headcount: l.headcount, note: l.note || "" }); };
@@ -3949,7 +3959,7 @@ function LaborTab({
         month,
         items: items.slice().sort((a, b) => (a.date < b.date ? 1 : -1)),
         days: items.reduce((s, l) => s + (Number(l.days ?? l.headcount) || 0), 0),
-        wage: items.reduce((s, l) => s + (Number(l.days) || 0) * rateOf(l), 0),
+        wage: items.reduce((s, l) => s + logPay(l, rateOf(l)), 0),
       }));
   };
 
@@ -3979,12 +3989,12 @@ function LaborTab({
   };
 
   const handleExportExcel = () => exportExcel("師傅出工與薪資", [
-    { name: "出工明細", rows: workLogs.map((l) => ({ 日期: l.date, 師傅: workerById[l.workerId]?.name || "已刪除師傅", 天數: Number(l.days) || 0, 日薪: rateOf(l), 薪資: (Number(l.days) || 0) * rateOf(l), 備註: l.note || "" })) },
+    { name: "出工明細", rows: workLogs.map((l) => ({ 日期: l.date, 師傅: workerById[l.workerId]?.name || "已刪除師傅", 天數: Number(l.days) || 0, 日薪: rateOf(l), 補貼項目: allowanceOf(l) > 0 ? l.allowanceType || "補貼" : "", 補貼金額: allowanceOf(l), 薪資: logPay(l, rateOf(l)), 備註: l.note || "" })) },
     { name: "依師傅彙總（目前區間）", rows: laborSummaryByWorker.map((r) => ({ 師傅: workerById[r.workerId]?.name || "已刪除師傅", 出工天數: r.days, 應付薪資: r.wage })) },
   ]);
   const handleExportWord = () => exportWord("師傅出工與薪資", "師傅出工與薪資", [
     { title: "薪資彙總（" + rangeLabel + "）", headers: ["師傅", "出工天數", "應付薪資"], rows: laborSummaryByWorker.map((r) => [workerById[r.workerId]?.name || "已刪除師傅", fmtNum(r.days), fmtMoney(r.wage)]) },
-    { title: "出工明細", headers: ["日期", "師傅", "天數", "日薪", "薪資", "備註"], rows: workLogs.map((l) => [l.date, workerById[l.workerId]?.name || "已刪除師傅", l.days, fmtMoney(rateOf(l)), fmtMoney((Number(l.days) || 0) * rateOf(l)), l.note || ""]) },
+    { title: "出工明細", headers: ["日期", "師傅", "天數", "日薪", "補貼", "薪資（含補貼）", "備註"], rows: workLogs.map((l) => [l.date, workerById[l.workerId]?.name || "已刪除師傅", l.days, fmtMoney(rateOf(l)), allowanceText(l) || "—", fmtMoney(logPay(l, rateOf(l))), l.note || ""]) },
   ]);
 
   return (
@@ -4069,11 +4079,22 @@ function LaborTab({
               {WAGE_OPTIONS.map((v) => <option key={v} value={v}>{fmtMoney(v)}</option>)}
             </select>
           </Field>
+          <Field label="補貼項目（選填）">
+            <select value={workLogForm.allowanceType || ""} onChange={(e) => { const allowanceType = e.target.value; setWorkLogForm({ ...workLogForm, allowanceType, allowance: !allowanceType ? "" : workLogForm.allowance || (allowanceType === "油錢" ? 200 : "") }); }}>
+              <option value="">不補貼</option>
+              {ALLOWANCE_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
+            </select>
+          </Field>
+          {workLogForm.allowanceType && (
+            <Field label="補貼金額">
+              <input type="number" min="0" step="any" value={workLogForm.allowance} onChange={(e) => setWorkLogForm({ ...workLogForm, allowance: e.target.value })} />
+            </Field>
+          )}
           <Field label="備註" wide>
             <input placeholder="選填，例：3樓配管" value={workLogForm.note} onChange={(e) => setWorkLogForm({ ...workLogForm, note: e.target.value })} />
           </Field>
         </div>
-        <div className="muted" style={{ fontSize: 11, marginTop: -6, marginBottom: 8 }}>提示：日薪預設帶入該師傅目前設定的日薪，這筆可以再調整，只會套用在這一天，不會影響其他已登記的出工紀錄或師傅的預設日薪。</div>
+        <div className="muted" style={{ fontSize: 11, marginTop: -6, marginBottom: 8 }}>提示：補貼會加在當天薪資上，一起算進人工成本。日薪預設帶入該師傅目前設定的日薪，這筆可以再調整，只會套用在這一天，不會影響其他已登記的出工紀錄或師傅的預設日薪。</div>
         <button type="button" className="wel-btn-primary" onClick={submitWorkLog} disabled={workers.length === 0}><Plus size={15} /> 新增出工紀錄</button>
       </div>
 
@@ -4142,7 +4163,7 @@ function LaborTab({
                           ) : (
                             <table className="wel-table">
                               <thead>
-                                <tr><th>日期</th><th>上下班時間</th><th className="right">天數</th><th className="right">日薪</th><th>備註</th></tr>
+                                <tr><th>日期</th><th>上下班時間</th><th className="right">天數</th><th className="right">日薪</th><th className="right">補貼</th><th>備註</th></tr>
                               </thead>
                               <tbody>
                                 {detailLogs.map((l) => (
@@ -4154,6 +4175,7 @@ function LaborTab({
                                     </td>
                                     <td className="right mono">{fmtNum(l.days)}</td>
                                     <td className="right mono">{fmtMoney(rateOf(l))}</td>
+                                    <td className="right mono">{allowanceText(l) || "—"}</td>
                                     <td className="muted">{l.note || "—"}</td>
                                   </tr>
                                 ))}
@@ -4178,7 +4200,7 @@ function LaborTab({
         {workers.map((w) => {
           const logs = logsByWorker[w.id] || [];
           const totalDays = logs.reduce((s, l) => s + (Number(l.days) || 0), 0);
-          const totalWage = logs.reduce((s, l) => s + (Number(l.days) || 0) * rateOf(l), 0);
+          const totalWage = logs.reduce((s, l) => s + logPay(l, rateOf(l)), 0);
           const isOpen = expandedWorker === w.id;
           const months = isOpen ? monthGroup(logs) : [];
           return (
@@ -4218,6 +4240,11 @@ function LaborTab({
                                     )}
                                     {WAGE_OPTIONS.map((v) => <option key={v} value={v}>{fmtMoney(v)}</option>)}
                                   </select>
+                                  <select className="wel-inline-rate" title="補貼項目" value={logDraft.allowanceType || ""} onChange={(e) => { const allowanceType = e.target.value; setLogDraft({ ...logDraft, allowanceType, allowance: !allowanceType ? "" : logDraft.allowance || (allowanceType === "油錢" ? 200 : "") }); }}>
+                                    <option value="">不補貼</option>
+                                    {ALLOWANCE_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
+                                  </select>
+                                  {logDraft.allowanceType && <input type="number" min="0" step="any" placeholder="補貼金額" value={logDraft.allowance} onChange={(e) => setLogDraft({ ...logDraft, allowance: e.target.value })} style={{ width: 80 }} />}
                                   <input placeholder="備註" value={logDraft.note} onChange={(e) => setLogDraft({ ...logDraft, note: e.target.value })} style={{ flex: 1 }} />
                                   <button className="wel-icon-btn" onClick={() => saveEditLog(l.id)}><CheckCircle2 size={13} /></button>
                                   <button className="wel-icon-btn" onClick={cancelEditLog}><X size={13} /></button>
@@ -4227,6 +4254,7 @@ function LaborTab({
                                   <span className="mono">{l.date}</span>
                                   <span className="mono muted">{fmtNum(l.days)} 天</span>
                                   <span className="mono muted">日薪 {fmtMoney(rateOf(l))}</span>
+                                  {allowanceOf(l) > 0 && <span className="wel-chip-info">{allowanceText(l)}</span>}
                                   <span className="muted" style={{ flex: 1 }}>{l.note || "—"}</span>
                                   <button className="wel-icon-btn" onClick={(e) => { e.stopPropagation(); deleteWorkLog(l.id); }}><X size={13} /></button>
                                 </div>
