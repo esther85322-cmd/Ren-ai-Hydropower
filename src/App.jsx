@@ -11,7 +11,7 @@ import {
   ChevronDown, ChevronRight, Copy, ListChecks, Wallet, ListOrdered, UserCheck,
   MessageSquare, CheckCircle2, Circle, FileSpreadsheet, FileText, PiggyBank, Hammer, Receipt, Pencil, NotebookPen, Paperclip, Upload, Download, Camera, ScanLine, ImagePlus, ChevronUp, Workflow, Calculator, Scale, BookOpen
 } from "lucide-react";
-import { storageGet, storageSet, storageGetAll, fileStore, fileLoad, fileRemove } from "./storage";
+import { storageGet, storageGetOrThrow, storageSet, storageGetAll, fileStore, fileLoad, fileRemove } from "./storage";
 import { parseReceiptText, parseItemListText, suggestNames } from "./receiptParse";
 import { lockApp } from "./PasswordGate.jsx";
 import { parseEstimateWorkbook } from "./estimateExcel";
@@ -127,6 +127,16 @@ const allowanceText = (l) => (allowanceOf(l) > 0 ? `${l.allowanceType || "補貼
 const withAllowance = (rec) => {
   const amt = Math.max(0, Math.round(Number(rec.allowance) || 0));
   return { ...rec, allowance: amt || undefined, allowanceType: amt ? rec.allowanceType || "其他" : undefined };
+};
+// 師傅領款：出工紀錄有 paidDate 就是「已領款」（紀錄保留，只是劃掉日期）。舊紀錄沒有這個欄位，視為未領。
+// 領款只是標記，工資照樣算在人工成本裡，不影響支出與損益
+const PAYDAY = 30; // 每月 30 號發薪（2 月用月底）
+const isPaidLog = (l) => !!l.paidDate;
+const mdText = (d) => `${Number((d || "").slice(5, 7))}/${Number((d || "").slice(8, 10))}`;
+const defaultSettleDate = (today) => {
+  const [y, m, d] = today.split("-").map(Number);
+  const last = new Date(y, d <= 10 ? m - 1 : m, 0); // 每月 10 日前先預設結上個月
+  return ymdStr(last.getFullYear(), last.getMonth() + 1, Math.min(PAYDAY, last.getDate()));
 };
 const WARRANTY_RATES = Array.from({ length: 11 }, (_, i) => i);
 const payTypeText = (p) => (p.payType === "term" ? `${Number(p.days) || 0} 天票` : p.payType === "sight" ? "即期票" : "匯款／現金");
@@ -1228,14 +1238,49 @@ export default function WaterElectricLedger() {
     setWorkLogForm({ ...emptyWorkLog, workerId: workLogForm.workerId, dailyRate: workers.find((w) => w.id === workLogForm.workerId)?.dailyRate ?? "" });
   };
   const deleteWorkLog = (id) => {
+    if (workLogs.some((l) => l.id === id && isPaidLog(l))) { showToast("這天已領款，要先取消領款才能刪除"); return; }
     const next = workLogs.filter((l) => l.id !== id);
     setWorkLogs(next);
     persistWorkLogs(next);
   };
   const updateWorkLog = (id, patch) => {
+    if (workLogs.some((l) => l.id === id && isPaidLog(l))) { showToast("這天已領款，要先取消領款才能修改"); return; }
     const next = workLogs.map((l) => (l.id === id ? { ...l, ...patch } : l));
     setWorkLogs(next);
     persistWorkLogs(next);
+  };
+
+  // 標記／取消領款。先重讀資料庫最新的出工紀錄再寫，避免蓋掉師傅剛打的卡；
+  // 如果跟畫面上看到的金額對不起來，就先更新畫面，請使用者重新確認
+  const setWorkLogsPaid = async (ids, paidDate) => {
+    const want = new Set(ids);
+    if (!want.size) return false;
+    try {
+      const fresh = await storageGetOrThrow("worklogs");
+      if (!Array.isArray(fresh)) throw new Error("no worklogs");
+      const seen = Object.fromEntries(workLogs.map((l) => [l.id, l]));
+      const hit = fresh.filter((l) => want.has(l.id));
+      const same = (a, b) => b && a.workerId === b.workerId && a.date === b.date && Number(a.days) === Number(b.days) && workLogRate(a) === workLogRate(b) && allowanceOf(a) === allowanceOf(b) && (a.paidDate || "") === (b.paidDate || "");
+      if (hit.length !== want.size || !hit.every((l) => same(l, seen[l.id]))) {
+        setWorkLogs(fresh);
+        showToast("出工紀錄剛才有變動，畫面已更新，請重新確認金額再按一次");
+        return false;
+      }
+      const next = fresh.map((l) => {
+        if (!want.has(l.id)) return l;
+        if (paidDate) return { ...l, dailyRate: workLogRate(l), paidDate };
+        const { paidDate: _removed, ...rest } = l;
+        return rest;
+      });
+      if (!(await storageSet("worklogs", next))) throw new Error("write failed");
+      setWorkLogs(next);
+      showToast(paidDate ? "已標記領款，紀錄都有保留" : "已取消領款，改回未領");
+      return true;
+    } catch (err) {
+      console.error("set paid failed", err);
+      showToast("領款沒有存成功，請檢查網路後再試一次");
+      return false;
+    }
   };
 
   const submitContract = (e) => {
@@ -2345,6 +2390,11 @@ export default function WaterElectricLedger() {
               contractTotalPrice={contractTotalPrice}
               clientPaidTotal={clientPaidTotal}
               profitLoss={profitLoss}
+              otherExpensesTotal={otherExpensesTotal}
+              fixedAssetsTotal={fixedAssetsTotal}
+              capitalTotal={capitalTotal}
+              clientPendingTotal={clientPendingTotal}
+              clientPayments={siteClientPayments}
               openDiscussionCount={openDiscussionCount}
               siteDiscussionItems={siteDiscussionItems}
               drillData={isAllSites ? {
@@ -2456,6 +2506,8 @@ export default function WaterElectricLedger() {
               submitWorkLog={submitWorkLog}
               deleteWorkLog={deleteWorkLog}
               updateWorkLog={updateWorkLog}
+              setWorkLogsPaid={setWorkLogsPaid}
+              showToast={showToast}
               laborRange={laborRange}
               setLaborRange={setLaborRange}
               laborSummaryByWorker={laborSummaryByWorker}
@@ -2971,7 +3023,9 @@ function SettlementCard({ siteBreakdown, drillData }) {
   );
 }
 
-function Dashboard({ totalCost, thisMonthCost, meterDigits, categoryBreakdown, monthlyTrend, months, monthFilter, setMonthFilter, inventory, catById, orderCount, laborTotalAllTime, grandTotal, workerCount, isAllSites, siteBreakdown, currentSiteName, contractPaidTotal, contractTotalPrice, clientPaidTotal, profitLoss, openDiscussionCount, siteDiscussionItems, drillData }) {
+function Dashboard({ totalCost, thisMonthCost, meterDigits, categoryBreakdown, monthlyTrend, months, monthFilter, setMonthFilter, inventory, catById, orderCount, laborTotalAllTime, grandTotal, workerCount, isAllSites, siteBreakdown, currentSiteName, contractPaidTotal, contractTotalPrice, clientPaidTotal, profitLoss, otherExpensesTotal, fixedAssetsTotal, capitalTotal, clientPendingTotal, clientPayments, openDiscussionCount, siteDiscussionItems, drillData }) {
+  const received = clientPayments.filter(isReceived);
+  const recv = (f) => received.reduce((t, p) => t + f(p), 0);
   const lowStock = inventory.filter((i) => i.remaining <= 0 && i.ordered > 0);
   const maxCat = Math.max(1, ...categoryBreakdown.map((d) => d.value));
   const maxSite = Math.max(1, ...siteBreakdown.map((d) => d.total));
@@ -2996,7 +3050,7 @@ function Dashboard({ totalCost, thisMonthCost, meterDigits, categoryBreakdown, m
       {/* Meter */}
       <div className="wel-meter-card">
         <div className="wel-meter-label">
-          <Gauge size={14} /> 累計總支出（材料＋人工＋發包領款，如同水電錶累計度數）
+          <Gauge size={14} /> 累計總支出（材料＋人工＋發包領款＋其他支出＋固定資產）
         </div>
         <div className="wel-meter">
           {meterDigits.map((d, i) => (
@@ -3005,12 +3059,34 @@ function Dashboard({ totalCost, thisMonthCost, meterDigits, categoryBreakdown, m
           <span className="wel-meter-unit">元</span>
         </div>
         <div className="wel-meter-sub">
-          <span>材料支出：<b>{fmtMoney(totalCost)}</b></span>
-          <span>人工薪資：<b>{fmtMoney(laborTotalAllTime)}</b></span>
-          <span>發包已付款：<b>{fmtMoney(contractPaidTotal)}</b>{contractTotalPrice > 0 && <span className="muted"> / 發包總價 {fmtMoney(contractTotalPrice)}</span>}</span>
           <span>本月材料支出：<b>{fmtMoney(thisMonthCost)}</b></span>
           <span>叫貨筆數：<b>{orderCount}</b> 筆</span>
           <span>師傅人數：<b>{workerCount}</b> 人</span>
+        </div>
+      </div>
+
+      <div className="wel-grid2">
+        <div className="wel-card">
+          <div className="wel-card-title"><Wallet size={14} /> 收入怎麼算</div>
+          <CalcRows rows={[
+            { label: "甲方請款", hint: "已入帳的收款，含稅", amount: recv((p) => Number(p.amount) || 0) },
+            { label: "保留款", hint: "甲方先扣著，還沒領回", amount: recv(warrantyOf), sign: "－", color: "var(--amber)" },
+            recv(deductOf) > 0 && { label: "其他扣款", hint: "清潔費、保險費、折讓等", amount: recv(deductOf), sign: "－", color: "var(--amber)" },
+            { label: "收入合計", hint: "實際入帳", amount: clientPaidTotal, total: true, color: "var(--teal)" },
+          ]} />
+          {clientPendingTotal > 0 && <div className="wel-calc-note">另有票據未到期 {fmtMoney(clientPendingTotal)}，到期後才算收入。</div>}
+        </div>
+        <div className="wel-card">
+          <div className="wel-card-title"><Gauge size={14} /> 支出怎麼算</div>
+          <CalcRows rows={[
+            { label: "材料", hint: "叫貨紀錄加總", amount: totalCost },
+            { label: "人工", hint: "出工天數 × 日薪 ＋ 補貼", amount: laborTotalAllTime, sign: "＋" },
+            { label: "發包", hint: `已領款的部分${contractTotalPrice > 0 ? `，發包總價 ${fmtMoney(contractTotalPrice)}` : ""}`, amount: contractPaidTotal, sign: "＋" },
+            { label: "其他支出", hint: "影印、會計、送禮等", amount: otherExpensesTotal, sign: "＋" },
+            { label: "固定資產", hint: "工具、設備", amount: fixedAssetsTotal, sign: "＋" },
+            { label: "支出合計", amount: grandTotal, total: true, color: "var(--amber)" },
+          ]} />
+          {capitalTotal > 0 && <div className="wel-calc-note">投入成本 {fmtMoney(capitalTotal)} 只做參考，不算在支出和損益裡。</div>}
         </div>
       </div>
 
@@ -3910,9 +3986,110 @@ function InventoryTab({ inventory, catById, categories, orders, usages, siteById
   );
 }
 
+// 師傅領款：結算到某一天為止還沒領的工資，按「已領款」後日期劃掉、紀錄保留
+function WorkerPayoutCard({ workLogs, workerById, siteById, rateOf, setWorkLogsPaid, isAllSites, sites }) {
+  const [settleTo, setSettleTo] = useState(() => defaultSettleDate(localToday()));
+  const [paidDate, setPaidDate] = useState(() => localToday());
+  const [openWorker, setOpenWorker] = useState(null);
+  const [openPaid, setOpenPaid] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const nameOf = (id) => workerById[id]?.name || "已刪除師傅";
+  const group = (logs, keyOf) => {
+    const map = {};
+    logs.forEach((l) => {
+      const k = keyOf(l);
+      const g = (map[k] = map[k] || { key: k, workerId: l.workerId, paidDate: l.paidDate, logs: [], days: 0, wage: 0 });
+      g.logs.push(l);
+      g.days += Number(l.days) || 0;
+      g.wage += logPay(l, rateOf(l));
+    });
+    return Object.values(map).map((g) => {
+      const list = g.logs.slice().sort((a, b) => (a.date < b.date ? -1 : 1));
+      return { ...g, logs: list, from: list[0].date, to: list[list.length - 1].date };
+    });
+  };
+  const unpaid = workLogs.filter((l) => !isPaidLog(l));
+  const due = group(unpaid.filter((l) => !settleTo || l.date <= settleTo), (l) => l.workerId).sort((a, b) => b.wage - a.wage);
+  const dueTotal = due.reduce((s, g) => s + g.wage, 0);
+  const later = unpaid.filter((l) => settleTo && l.date > settleTo).reduce((s, l) => s + logPay(l, rateOf(l)), 0);
+  const paid = group(workLogs.filter(isPaidLog), (l) => `${l.paidDate}|${l.workerId}`).sort((a, b) => (a.paidDate === b.paidDate ? b.wage - a.wage : a.paidDate < b.paidDate ? 1 : -1));
+  const line = (g) => `${nameOf(g.workerId)}：${fmtNum(g.days)} 天（${g.from} ～ ${g.to}），${fmtMoney(g.wage)}`;
+  const run = async (ids, date) => { setBusy(true); await setWorkLogsPaid(ids, date); setBusy(false); };
+  const pay = (groups) => {
+    if (!paidDate) return;
+    const total = groups.reduce((s, g) => s + g.wage, 0);
+    if (!window.confirm(`確定標記為「已領款」嗎？\n\n${groups.map(line).join("\n")}\n${groups.length > 1 ? `\n合計 ${fmtMoney(total)}\n` : ""}\n領款日期：${paidDate}\n\n（出工紀錄會保留，按錯可以取消）`)) return;
+    run(groups.flatMap((g) => g.logs.map((l) => l.id)), paidDate);
+  };
+  const undo = (g) => {
+    if (!window.confirm(`要取消這次領款嗎？\n\n${line(g)}\n領款日期：${g.paidDate}\n\n取消後會改回「未領」，出工紀錄不會刪除。`)) return;
+    run(g.logs.map((l) => l.id), null);
+  };
+  const detail = (g) => (
+    <div className="wel-timeline-wrap">
+      {g.logs.map((l) => (
+        <div key={l.id} className="wel-attendance-item" style={{ flexWrap: "wrap" }}>
+          <span className={"mono" + (isPaidLog(l) ? " wel-paid-date" : "")}>{l.date}</span>
+          <span className="mono muted">{fmtNum(l.days)} 天 × {fmtMoney(rateOf(l))}{allowanceOf(l) > 0 ? ` ＋ ${allowanceText(l)}` : ""}</span>
+          <b className="mono">＝ {fmtMoney(logPay(l, rateOf(l)))}</b>
+          <span className="muted" style={{ flex: 1 }}>{[isAllSites ? siteById[l.siteId]?.name : "", l.note].filter(Boolean).join("　")}</span>
+        </div>
+      ))}
+    </div>
+  );
+  const row = (g, open, toggle, action) => (
+    <div key={g.key} className="wel-payout-row">
+      <div className="wel-payout-head">
+        <button type="button" className="wel-payout-toggle" onClick={toggle} title="點一下看每一天">
+          {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          <b>{nameOf(g.workerId)}</b>
+          <span className="muted">{fmtNum(g.days)} 天（{mdText(g.from)}{g.from !== g.to ? ` ～ ${mdText(g.to)}` : ""}）</span>
+        </button>
+        <b className="mono wel-payout-amt">{fmtMoney(g.wage)}</b>
+        {action}
+      </div>
+      {open && detail(g)}
+    </div>
+  );
+  return (
+    <div className="wel-card">
+      <div className="wel-card-title"><Banknote size={14} /> 師傅領款（每月 {PAYDAY} 號發薪）</div>
+      <div className="wel-range-bar">
+        <label>結算到：<input type="date" value={settleTo} onChange={(e) => setSettleTo(e.target.value)} /></label>
+        <label>領款日期：<input type="date" value={paidDate} onChange={(e) => setPaidDate(e.target.value)} /></label>
+      </div>
+      <div className="wel-labor-summary" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", marginBottom: 12 }}>
+        <div className="wel-labor-stat"><span>到結算日還沒領</span><b style={{ color: "var(--amber)" }}>{fmtMoney(dueTotal)}</b></div>
+        <div className="wel-labor-stat"><span>已領款累計</span><b style={{ color: "var(--teal)" }}>{fmtMoney(paid.reduce((s, g) => s + g.wage, 0))}</b></div>
+        {later > 0 && <div className="wel-labor-stat"><span>結算日之後（下次領）</span><b className="muted">{fmtMoney(later)}</b></div>}
+      </div>
+      <div className="wel-payout-title">還沒領</div>
+      {due.length === 0 && <Empty text="到結算日為止都領完了" />}
+      {due.map((g) => row(g, openWorker === g.key, () => setOpenWorker(openWorker === g.key ? null : g.key),
+        <button type="button" className="wel-btn-primary" disabled={busy || !paidDate} onClick={() => pay([g])}><CheckCircle2 size={14} /> 已領款</button>))}
+      {due.length > 1 && (
+        <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 8 }}>
+          <button type="button" className="wel-btn-ghost" disabled={busy || !paidDate} onClick={() => pay(due)}>上面 {due.length} 位全部標記已領（{fmtMoney(dueTotal)}）</button>
+        </div>
+      )}
+      {paid.length > 0 && <div className="wel-payout-title" style={{ marginTop: 16 }}>領款紀錄</div>}
+      {paid.map((g) => row(g, openPaid === g.key, () => setOpenPaid(openPaid === g.key ? null : g.key), (
+        <>
+          <span className="wel-chip wel-chip-info">已領 {g.paidDate}</span>
+          <button type="button" className="wel-btn-ghost" disabled={busy} onClick={() => undo(g)}>取消</button>
+        </>
+      )))}
+      <div className="muted" style={{ fontSize: 11.5, marginTop: 10 }}>
+        領款只是把日期劃掉，紀錄都會保留，工資照樣算在人工成本裡。已領款的日子要先取消領款才能修改或刪除。
+        {!isAllSites && sites.length > 1 ? "這裡只算目前這個案場；師傅兩邊都有出工時，到「全部案場」可以一起領。" : ""}
+      </div>
+    </div>
+  );
+}
+
 function LaborTab({
   workers, workLogs, workerById, siteById, newWorker, setNewWorker, addWorker, updateWorkerRate, removeWorker,
-  workLogForm, setWorkLogForm, submitWorkLog, deleteWorkLog, updateWorkLog,
+  workLogForm, setWorkLogForm, submitWorkLog, deleteWorkLog, updateWorkLog, setWorkLogsPaid, showToast,
   laborRange, setLaborRange, laborSummaryByWorker, laborRangeTotal, laborRangeDays, laborTotalAllTime, isAllSites, sites, setCurrentSiteId,
   contractWorkLogs, contractRows, addAttendance, deleteAttendance, updateAttendance,
 }) {
@@ -3989,12 +4166,12 @@ function LaborTab({
   };
 
   const handleExportExcel = () => exportExcel("師傅出工與薪資", [
-    { name: "出工明細", rows: workLogs.map((l) => ({ 日期: l.date, 師傅: workerById[l.workerId]?.name || "已刪除師傅", 天數: Number(l.days) || 0, 日薪: rateOf(l), 補貼項目: allowanceOf(l) > 0 ? l.allowanceType || "補貼" : "", 補貼金額: allowanceOf(l), 薪資: logPay(l, rateOf(l)), 備註: l.note || "" })) },
+    { name: "出工明細", rows: workLogs.map((l) => ({ 日期: l.date, 師傅: workerById[l.workerId]?.name || "已刪除師傅", 天數: Number(l.days) || 0, 日薪: rateOf(l), 補貼項目: allowanceOf(l) > 0 ? l.allowanceType || "補貼" : "", 補貼金額: allowanceOf(l), 薪資: logPay(l, rateOf(l)), 領款日期: l.paidDate || "", 備註: l.note || "" })) },
     { name: "依師傅彙總（目前區間）", rows: laborSummaryByWorker.map((r) => ({ 師傅: workerById[r.workerId]?.name || "已刪除師傅", 出工天數: r.days, 應付薪資: r.wage })) },
   ]);
   const handleExportWord = () => exportWord("師傅出工與薪資", "師傅出工與薪資", [
     { title: "薪資彙總（" + rangeLabel + "）", headers: ["師傅", "出工天數", "應付薪資"], rows: laborSummaryByWorker.map((r) => [workerById[r.workerId]?.name || "已刪除師傅", fmtNum(r.days), fmtMoney(r.wage)]) },
-    { title: "出工明細", headers: ["日期", "師傅", "天數", "日薪", "補貼", "薪資（含補貼）", "備註"], rows: workLogs.map((l) => [l.date, workerById[l.workerId]?.name || "已刪除師傅", l.days, fmtMoney(rateOf(l)), allowanceText(l) || "—", fmtMoney(logPay(l, rateOf(l))), l.note || ""]) },
+    { title: "出工明細", headers: ["日期", "師傅", "天數", "日薪", "補貼", "薪資（含補貼）", "領款", "備註"], rows: workLogs.map((l) => [l.date, workerById[l.workerId]?.name || "已刪除師傅", l.days, fmtMoney(rateOf(l)), allowanceText(l) || "—", fmtMoney(logPay(l, rateOf(l))), l.paidDate ? `已領 ${l.paidDate}` : "未領", l.note || ""]) },
   ]);
 
   return (
@@ -4098,6 +4275,8 @@ function LaborTab({
         <button type="button" className="wel-btn-primary" onClick={submitWorkLog} disabled={workers.length === 0}><Plus size={15} /> 新增出工紀錄</button>
       </div>
 
+      <WorkerPayoutCard workLogs={workLogs} workerById={workerById} siteById={siteById} rateOf={rateOf} setWorkLogsPaid={setWorkLogsPaid} isAllSites={isAllSites} sites={sites} />
+
       {/* Adjustable range summary */}
       <div className="wel-card">
         <div className="wel-card-title"><CalendarRange size={14} /> 薪資試算（可隨時調整區間）</div>
@@ -4168,7 +4347,7 @@ function LaborTab({
                               <tbody>
                                 {detailLogs.map((l) => (
                                   <tr key={l.id}>
-                                    <td className="mono">{l.date}</td>
+                                    <td className="mono"><span className={isPaidLog(l) ? "wel-paid-date" : undefined}>{l.date}</span>{isPaidLog(l) && <span className="wel-chip wel-chip-info" style={{ marginLeft: 6 }}>已領 {mdText(l.paidDate)}</span>}</td>
                                     <td className="mono">
                                       {l.startTime && l.endTime ? `${l.startTime} - ${l.endTime}` : "—"}
                                       {l.overtimeHours > 0 ? <span className="muted" style={{ marginLeft: 6 }}>（加班 {l.overtimeHours} 小時）</span> : null}
@@ -4250,8 +4429,9 @@ function LaborTab({
                                   <button className="wel-icon-btn" onClick={cancelEditLog}><X size={13} /></button>
                                 </div>
                               ) : (
-                                <div key={l.id} className="wel-attendance-item wel-row-clickable" onClick={() => startEditLog(l)}>
-                                  <span className="mono">{l.date}</span>
+                                <div key={l.id} className="wel-attendance-item wel-row-clickable" onClick={() => (isPaidLog(l) ? showToast("這天已領款，要先取消領款才能修改") : startEditLog(l))}>
+                                  <span className={"mono" + (isPaidLog(l) ? " wel-paid-date" : "")}>{l.date}</span>
+                                  {isPaidLog(l) && <span className="wel-chip wel-chip-info">已領 {mdText(l.paidDate)}</span>}
                                   <span className="mono muted">{fmtNum(l.days)} 天</span>
                                   <span className="mono muted">日薪 {fmtMoney(rateOf(l))}</span>
                                   {allowanceOf(l) > 0 && <span className="wel-chip-info">{allowanceText(l)}</span>}
@@ -5954,6 +6134,20 @@ function DeductionsEditor({ rows, onChange }) {
   );
 }
 
+// 一行一行列出金額怎麼算出來（請款單、首頁共用）
+function CalcRows({ rows }) {
+  return (
+    <div className="wel-calc">
+      {rows.filter(Boolean).map((r, i) => (
+        <div key={i} className={"wel-calc-row" + (r.total ? " total" : "")}>
+          <span>{r.label}{r.hint && <small>{r.hint}</small>}</span>
+          <b className="mono" style={r.color ? { color: r.color } : undefined}>{r.sign ? r.sign + " " : ""}{fmtMoney(r.amount)}</b>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 // 請款單（期數）：每期一張請款單（Word／PDF）＋請款日期；並提醒每月 17～20 日領票、20 日前送請款單
 function ClientClaimsPanel({ claims, payments, isAllSites, addClaim, updateClaim, deleteClaim, addFiles, removeFile, openFile, payForClaim, showToast }) {
   const today = localToday();
@@ -5998,6 +6192,11 @@ function ClientClaimsPanel({ claims, payments, isAllSites, addClaim, updateClaim
       {sorted.map((c) => {
         const am2 = claimAmounts(c.untaxed, c.deductions);
         const linked = payments.filter((x) => x.claimId === c.id);
+        // 這期收了多少：已入帳、票據未到期、還沒登記的
+        const gotNet = linked.reduce((t, x) => t + receivedAmt(x), 0);
+        const waitNet = linked.reduce((t, x) => t + (isReceived(x) ? 0 : netAmt(x)), 0);
+        const leftGross = Math.max(0, Math.round(am2.gross - linked.reduce((t, x) => t + (Number(x.amount) || 0), 0)));
+        const extraDeduct = Math.max(0, linked.reduce((t, x) => t + deductOf(x), 0) - am2.deduct);
         const inTime = dayOf(c.claimDate) <= CLAIM_SEND_DEADLINE;
         const isEdit = editId === c.id && draft;
         const open = isOpenClaim(c.id) || !!isEdit;
@@ -6011,7 +6210,7 @@ function ClientClaimsPanel({ claims, payments, isAllSites, addClaim, updateClaim
               </button>
               <span className="mono">請款日期 {c.claimDate}</span>
               <span className="wel-chip" style={{ color: inTime ? "var(--green)" : "var(--amber)" }}>{inTime ? `✓ ${c.claimDate.slice(5, 7)} 月 20 日前送出` : `已逾 ${c.claimDate.slice(5, 7)} 月 20 日，算下個月的票`}</span>
-              {!open && <span className="mono muted" style={{ fontSize: 12.5 }}>總請款 <b style={{ color: "var(--teal)" }}>{fmtMoney(am2.payable)}</b>　{(c.files || []).length} 個檔案　{linked.length > 0 ? "已登記收款" : "未登記收款"}</span>}
+              {!open && <span className="mono muted" style={{ fontSize: 12.5 }}>總請款 <b style={{ color: "var(--teal)" }}>{fmtMoney(am2.payable)}</b>　{(c.files || []).length} 個檔案　{linked.length === 0 ? "還沒登記收款" : `已入帳 ${fmtMoney(gotNet)}${waitNet > 0 ? `、未到期 ${fmtMoney(waitNet)}` : ""}`}</span>}
               <span style={{ flex: 1 }} />
               {!isAllSites && !isEdit && <button type="button" className="wel-btn-ghost" onClick={() => { setOpenMap({ ...openMap, [c.id]: true }); setEditId(c.id); setDraft({ period: c.period, claimDate: c.claimDate, untaxed: c.untaxed, note: c.note || "", deductions: c.deductions || [] }); }}><Pencil size={13} /> 編輯</button>}
               {!isAllSites && <button type="button" className="wel-icon-btn" title="刪除這期請款單" onClick={() => deleteClaim(c.id)}><Trash2 size={14} /></button>}
@@ -6037,17 +6236,14 @@ function ClientClaimsPanel({ claims, payments, isAllSites, addClaim, updateClaim
                 </div>
               </div>
             ) : (
-              <div className="wel-labor-summary" style={{ marginTop: 10 }}>
-                <div className="wel-labor-stat"><span>本期請款（未稅）</span><b>{fmtMoney(am2.untaxed)}</b></div>
-                <div className="wel-labor-stat"><span>營業稅 5%</span><b>{fmtMoney(am2.tax)}</b></div>
-                <div className="wel-labor-stat"><span>含稅金額</span><b>{fmtMoney(am2.gross)}</b></div>
-                <div className="wel-labor-stat"><span>保留款（含稅 5%）</span><b style={{ color: "var(--amber)" }}>－{fmtMoney(am2.retention)}</b></div>
-                <div className="wel-labor-stat"><span>{am2.deduct > 0 ? "扣除保留款後金額" : "扣除保留款後總請款金額"}</span><b style={{ color: "var(--teal)" }}>{fmtMoney(am2.net)}</b></div>
-                {am2.deductions.map((d, i) => (
-                  <div key={i} className="wel-labor-stat"><span>扣款：{d.name || "其他"}</span><b style={{ color: "var(--amber)" }}>－{fmtMoney(d.amount)}</b></div>
-                ))}
-                {am2.deduct > 0 && <div className="wel-labor-stat"><span>扣款後總請款金額</span><b style={{ color: "var(--teal)" }}>{fmtMoney(am2.payable)}</b></div>}
-              </div>
+              <CalcRows rows={[
+                { label: "本期請款（未稅）", amount: am2.untaxed },
+                { label: "營業稅", hint: "未稅 × 5%", amount: am2.tax, sign: "＋" },
+                { label: "含稅金額", amount: am2.gross, total: true },
+                { label: "保留款", hint: "含稅 × 5%，完工後領回", amount: am2.retention, sign: "－", color: "var(--amber)" },
+                ...am2.deductions.map((d) => ({ label: `扣款：${d.name || "其他"}`, amount: d.amount, sign: "－", color: "var(--amber)" })),
+                { label: "這期應收", amount: am2.payable, total: true, color: "var(--teal)" },
+              ]} />
             )}
             {c.note && !isEdit && <div className="muted" style={{ fontSize: 12.5, marginTop: 6 }}>{c.note}</div>}
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: 10 }}>
@@ -6066,10 +6262,18 @@ function ClientClaimsPanel({ claims, payments, isAllSites, addClaim, updateClaim
                 </label>
               )}
             </div>
+            {linked.length > 0 && (
+              <div className="wel-labor-summary" style={{ marginTop: 10, gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))" }}>
+                <div className="wel-labor-stat"><span>已入帳</span><b style={{ color: "var(--green)" }}>{fmtMoney(gotNet)}</b></div>
+                <div className="wel-labor-stat"><span>票據未到期</span><b style={{ color: "var(--amber)" }}>{fmtMoney(waitNet)}</b></div>
+                {extraDeduct > 0 && <div className="wel-labor-stat"><span>收款時另外扣款</span><b style={{ color: "var(--amber)" }}>－ {fmtMoney(extraDeduct)}</b></div>}
+                {leftGross > 0 && <div className="wel-labor-stat"><span>還沒登記收款（含稅，未扣保留款）</span><b style={{ color: "var(--red)" }}>{fmtMoney(leftGross)}</b></div>}
+              </div>
+            )}
             <div style={{ marginTop: 10, fontSize: 12.5, display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
               {linked.length > 0
-                ? <span className="muted">已登記收款：{linked.map((x) => `${x.date}　請款 ${fmtMoney(x.amount)}、實收 ${fmtMoney(netAmt(x))}（${isReceived(x) ? "已入帳" : `${payDueDate(x)} 入帳`}）`).join("；")}</span>
-                : <span className="muted">這期還沒登記收款</span>}
+                ? (leftGross === 0 && <span className="muted">{waitNet > 0 ? "這期的款項都登記了，等票據到期入帳。" : "這期的款項都收齊了。"}</span>)
+                : <span style={{ color: "var(--amber)" }}>這期還沒登記收款，應收 {fmtMoney(am2.payable)}</span>}
               {!isAllSites && linked.length === 0 && <button type="button" className="wel-btn-ghost" onClick={() => payForClaim(c, am2)}><Banknote size={13} /> 登記這期收款（帶入含稅金額、保留款 5%{am2.deduct > 0 ? "、扣款" : ""}）</button>}
             </div>
             </>)}
@@ -6131,9 +6335,9 @@ function ClientPaymentsTab({
   };
   const pendingChecks = useMemo(() => clientPayments.filter((p) => !isReceived(p)).sort((a, b) => (payDueDate(a) < payDueDate(b) ? -1 : 1)), [clientPayments]);
   const statusOf = (p) => {
-    if (isReceived(p)) return { ok: true, text: p.payType === "term" || p.payType === "sight" ? `已入帳（${payDueDate(p)}）` : "已入帳" };
+    if (isReceived(p)) return { ok: true, text: `已入帳 ${payDueDate(p)}` };
     const left = daysBetween(localToday(), payDueDate(p));
-    return { ok: false, text: `未到期，${left} 天後（${payDueDate(p)}）入帳` };
+    return { ok: false, text: `未到期，${payDueDate(p)} 入帳（還有 ${left} 天）` };
   };
   const siteTotalPrice = Number(currentSite?.clientTotalPrice) || 0;
   const siteWarrantyRate = Number(currentSite?.warrantyRate) || 0;
@@ -6329,13 +6533,13 @@ function ClientPaymentsTab({
       </div>
 
       {/* Collections log */}
-      <div className="wel-card" style={{ padding: 0, overflow: "hidden" }}>
-        <table className="wel-table">
+      <div className="wel-card" style={{ padding: 0, overflowX: "auto" }}>
+        <table className="wel-table" style={{ minWidth: 820 }}>
           <thead>
-            <tr>{isAllSites && <th>案場</th>}<th>日期</th><th>請款項目</th><th>方式</th><th className="right">請款金額</th><th className="right">扣保固款</th><th className="right">實收</th><th>入帳狀態</th><th>備註</th><th></th></tr>
+            <tr>{isAllSites && <th>案場</th>}<th>日期</th><th>請款項目</th><th>方式</th><th className="right">怎麼算</th><th className="right">實收</th><th>入帳狀態</th><th>備註</th><th></th></tr>
           </thead>
           <tbody>
-            {sortedClientPayments.length === 0 && (<tr><td colSpan={isAllSites ? 10 : 9}><Empty text="尚無甲方收款紀錄" /></td></tr>)}
+            {sortedClientPayments.length === 0 && (<tr><td colSpan={isAllSites ? 9 : 8}><Empty text="尚無甲方收款紀錄" /></td></tr>)}
             {sortedClientPayments.map((p) => {
               const isOpen = expandedPaymentId === p.id;
               return (
@@ -6351,8 +6555,11 @@ function ClientPaymentsTab({
                   </span>
                 </td>
                 <td className="muted">{payTypeText(p)}</td>
-                <td className="right mono">{fmtMoney(p.amount)}</td>
-                <td className="right mono muted">{p.releasesWarranty ? "返還" : warrantyOf(p) > 0 ? `${fmtMoney(warrantyOf(p))}（${p.warrantyRate}%）` : "—"}{deductOf(p) > 0 && <div style={{ fontSize: 11.5 }}>另扣款 {fmtMoney(deductOf(p))}</div>}</td>
+                <td className="right mono" style={{ whiteSpace: "nowrap", lineHeight: 1.7 }}>
+                  <div>{p.releasesWarranty ? "保固款返還" : "請款"} {fmtMoney(p.amount)}</div>
+                  {warrantyOf(p) > 0 && <div className="muted">－ 保留款 {p.warrantyRate}%　{fmtMoney(warrantyOf(p))}</div>}
+                  {deductOf(p) > 0 && <div className="muted">－ 其他扣款　{fmtMoney(deductOf(p))}</div>}
+                </td>
                 <td className="right mono strong" style={{ color: isReceived(p) ? "var(--teal)" : "var(--amber)" }}>{fmtMoney(netAmt(p))}</td>
                 <td>{(() => { const st = statusOf(p); return <span className={st.ok ? "wel-chip-info" : "wel-chip"} style={st.ok ? undefined : { color: "var(--amber)" }}>{st.text}</span>; })()}</td>
                 <td className="muted">{p.note || "—"}</td>
@@ -6360,7 +6567,7 @@ function ClientPaymentsTab({
               </tr>
               {isOpen && paymentDraft && (
                 <tr onClick={(e) => e.stopPropagation()}>
-                  <td colSpan={isAllSites ? 10 : 9} style={{ padding: 0 }}>
+                  <td colSpan={isAllSites ? 9 : 8} style={{ padding: 0 }}>
                     <div className="wel-timeline-wrap">
                       <div className="wel-form-grid">
                         <Field label="收款日期／收票日">
@@ -9692,6 +9899,22 @@ function StyleBlock() {
       .wel-meter-sub { display: flex; gap: 22px; margin-top: 12px; font-size: 12.5px; color: var(--text-muted); font-family: var(--font-body); }
       .wel-meter-sub b { color: var(--text); font-family: var(--font-mono); font-weight: 500; }
 
+      .wel-chip.wel-chip-info { background: rgba(74,144,164,0.15); border-color: rgba(74,144,164,0.4); color: #B9DCE6; }
+      .wel-paid-date { text-decoration: line-through; opacity: 0.6; }
+      .wel-calc { margin-top: 10px; display: flex; flex-direction: column; }
+      .wel-calc-row { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; padding: 7px 2px; border-bottom: 1px solid var(--border); font-size: 13.5px; }
+      .wel-calc-row:last-child { border-bottom: none; }
+      .wel-calc-row small { display: block; font-size: 11.5px; color: var(--text-muted); margin-top: 2px; }
+      .wel-calc-row b { white-space: nowrap; font-weight: 500; font-size: 14.5px; }
+      .wel-calc-row.total { font-weight: 600; }
+      .wel-calc-row.total b { font-weight: 600; font-size: 17px; }
+      .wel-calc-note { margin-top: 8px; font-size: 12px; color: var(--text-muted); }
+      .wel-payout-title { font-size: 12.5px; font-weight: 600; color: var(--text-muted); margin-bottom: 4px; }
+      .wel-payout-row { border-bottom: 1px solid var(--border); padding: 6px 0; }
+      .wel-payout-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+      .wel-payout-toggle { flex: 1; min-width: 190px; display: flex; align-items: center; gap: 7px; flex-wrap: wrap; background: none; border: 0; padding: 6px 0; color: var(--text); font-family: var(--font-body); font-size: 13.5px; text-align: left; cursor: pointer; }
+      .wel-payout-row .wel-timeline-wrap { margin-top: 8px; }
+      .wel-payout-amt { font-size: 15px; white-space: nowrap; }
       .wel-profit-card {
         display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
         background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px 20px;

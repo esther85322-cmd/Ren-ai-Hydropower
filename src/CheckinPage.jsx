@@ -139,6 +139,10 @@ export default function CheckinPage() {
       const list = (await storageGetOrThrow("worklogs")) || [];
       const note = `打卡 ${form.start}-${form.end}${result.overtimeHours > 0 ? `，加班 ${result.overtimeHours} 小時` : ""}`;
       const matchIdx = list.findIndex((l) => l.workerId === form.workerId && l.date === form.date);
+      if (matchIdx >= 0 && list[matchIdx].paidDate) {
+        setError("這一天已經領款，不能再改打卡；要修改請先到帳本的「師傅領款」取消領款");
+        return;
+      }
       let next;
       if (matchIdx >= 0) {
         next = list.map((l, i) =>
