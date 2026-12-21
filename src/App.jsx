@@ -134,9 +134,12 @@ const PAYDAY = 30; // 每月 30 號發薪（2 月用月底）
 const isPaidLog = (l) => !!l.paidDate;
 const mdText = (d) => `${Number((d || "").slice(5, 7))}/${Number((d || "").slice(8, 10))}`;
 const defaultSettleDate = (today) => {
+  // 預設「已經過了的最近一個發薪日」：還沒到這個月 30 號，就結到上個月 30 號，避免把這個月還沒發的出工標成已領
   const [y, m, d] = today.split("-").map(Number);
-  const last = new Date(y, d <= 10 ? m - 1 : m, 0); // 每月 10 日前先預設結上個月
-  return ymdStr(last.getFullYear(), last.getMonth() + 1, Math.min(PAYDAY, last.getDate()));
+  const payDayOf = (yy, mm) => Math.min(PAYDAY, new Date(yy, mm, 0).getDate());
+  if (d >= payDayOf(y, m)) return ymdStr(y, m, payDayOf(y, m));
+  const prev = new Date(y, m - 1, 0);
+  return ymdStr(prev.getFullYear(), prev.getMonth() + 1, payDayOf(prev.getFullYear(), prev.getMonth() + 1));
 };
 const WARRANTY_RATES = Array.from({ length: 11 }, (_, i) => i);
 const payTypeText = (p) => (p.payType === "term" ? `${Number(p.days) || 0} 天票` : p.payType === "sight" ? "即期票" : "匯款／現金");
