@@ -316,6 +316,7 @@ export default function WaterElectricLedger() {
   const receiptsRef = useRef(receipts);
   receiptsRef.current = receipts;
   const [capitalContributions, setCapitalContributions] = useState([]);
+  const [ownerProfits, setOwnerProfits] = useState([]);
   const [fixedAssets, setFixedAssets] = useState([]);
   const [otherExpenses, setOtherExpenses] = useState([]);
   const [defects, setDefects] = useState([]);
@@ -357,6 +358,7 @@ export default function WaterElectricLedger() {
       const mi = data.materialitems ?? [];
       const sup = data.suppliers ?? [];
       const cc = data.capitalcontributions ?? [];
+      const opf = data.ownerprofits ?? [];
       const fa = data.fixedassets ?? [];
       const oe = data.otherexpenses ?? [];
       const ccl = data.clientclaims ?? [];
@@ -402,6 +404,7 @@ export default function WaterElectricLedger() {
       setMaterialItems(mi);
       setSuppliers(sup);
       setCapitalContributions(cc);
+      setOwnerProfits(opf);
       setFixedAssets(fa);
       setOtherExpenses(oe);
       setClientClaims(ccl);
@@ -1214,6 +1217,15 @@ export default function WaterElectricLedger() {
     setWorkers(next);
     persistWorkers(next);
   };
+  const toggleWorkerOwner = (id) => {
+    const next = workers.map((w) => {
+      if (w.id !== id) return w;
+      const { isOwner, ...rest } = w;
+      return isOwner ? rest : { ...rest, isOwner: true };
+    });
+    setWorkers(next);
+    persistWorkers(next);
+  };
   const removeWorker = (id) => {
     if (workLogs.some((l) => l.workerId === id)) {
       showToast("此師傅已有出工紀錄，無法刪除");
@@ -1285,6 +1297,26 @@ export default function WaterElectricLedger() {
       return false;
     }
   };
+
+  // 老闆利潤：先重讀資料庫最新的紀錄再寫，讀不到就不寫，避免蓋掉舊紀錄
+  const changeOwnerProfits = async (change, okText) => {
+    try {
+      const fresh = (await storageGetOrThrow("ownerprofits")) ?? [];
+      if (!Array.isArray(fresh)) throw new Error("bad ownerprofits");
+      const next = change(fresh);
+      if (!next) { setOwnerProfits(fresh); showToast("這一天已經記過了，要改的話請先刪除舊的那筆"); return false; }
+      if (!(await storageSet("ownerprofits", next))) throw new Error("write failed");
+      setOwnerProfits(next);
+      showToast(okText);
+      return true;
+    } catch (err) {
+      console.error("owner profit failed", err);
+      showToast("利潤沒有存成功，請檢查網路後再試一次");
+      return false;
+    }
+  };
+  const addOwnerProfit = (rec) => changeOwnerProfits((list) => (list.some((r) => r.date === rec.date) ? null : [{ id: uid(), ...rec }, ...list]), "已記錄這次的利潤");
+  const deleteOwnerProfit = (id) => changeOwnerProfits((list) => list.filter((r) => r.id !== id), "已刪除這筆利潤紀錄");
 
   const submitContract = (e) => {
     if (e && e.preventDefault) e.preventDefault();
@@ -2504,6 +2536,11 @@ export default function WaterElectricLedger() {
               addWorker={addWorker}
               updateWorkerRate={updateWorkerRate}
               removeWorker={removeWorker}
+              toggleWorkerOwner={toggleWorkerOwner}
+              allWorkLogs={workLogs}
+              ownerProfits={ownerProfits}
+              addOwnerProfit={addOwnerProfit}
+              deleteOwnerProfit={deleteOwnerProfit}
               workLogForm={workLogForm}
               setWorkLogForm={setWorkLogForm}
               submitWorkLog={submitWorkLog}
@@ -4011,7 +4048,10 @@ function WorkerPayoutCard({ workLogs, workerById, siteById, rateOf, setWorkLogsP
       return { ...g, logs: list, from: list[0].date, to: list[list.length - 1].date };
     });
   };
-  const unpaid = workLogs.filter((l) => !isPaidLog(l));
+  // 老闆的出工只算成本，不列入要發的薪水
+  const isOwnerLog = (l) => !!workerById[l.workerId]?.isOwner;
+  const unpaid = workLogs.filter((l) => !isPaidLog(l) && !isOwnerLog(l));
+  const ownerNames = [...new Set(workLogs.filter(isOwnerLog).map((l) => nameOf(l.workerId)))];
   const due = group(unpaid.filter((l) => !settleTo || l.date <= settleTo), (l) => l.workerId).sort((a, b) => b.wage - a.wage);
   const dueTotal = due.reduce((s, g) => s + g.wage, 0);
   const later = unpaid.filter((l) => settleTo && l.date > settleTo).reduce((s, l) => s + logPay(l, rateOf(l)), 0);
@@ -4083,15 +4123,105 @@ function WorkerPayoutCard({ workLogs, workerById, siteById, rateOf, setWorkLogsP
         </>
       )))}
       <div className="muted" style={{ fontSize: 11.5, marginTop: 10 }}>
-        領款只是把日期劃掉，紀錄都會保留，工資照樣算在人工成本裡。已領款的日子要先取消領款才能修改或刪除。
+        {ownerNames.length > 0 ? `${ownerNames.join("、")}是老闆，出工只算成本，不列在這裡發薪水。` : ""}領款只是把日期劃掉，紀錄都會保留，工資照樣算在人工成本裡。已領款的日子要先取消領款才能修改或刪除。
         {!isAllSites && sites.length > 1 ? "這裡只算目前這個案場；師傅兩邊都有出工時，到「全部案場」可以一起領。" : ""}
       </div>
     </div>
   );
 }
 
+// 老闆利潤：每次發薪領出來的錢 − 師傅薪水 ＝ 剩下的利潤。只是紀錄，不算進支出與損益（老闆的出工已經算在人工成本裡）
+function OwnerProfitCard({ allWorkLogs, workers, rateOf, ownerProfits, addOwnerProfit, deleteOwnerProfit }) {
+  const owners = workers.filter((w) => w.isOwner);
+  const ownerIds = new Set(owners.map((w) => w.id));
+  const paidWagesOn = (date) => allWorkLogs.filter((l) => l.paidDate === date && !ownerIds.has(l.workerId)).reduce((s, l) => s + logPay(l, rateOf(l)), 0);
+  const recorded = new Set(ownerProfits.map((r) => r.date));
+  const payDates = [...new Set(allWorkLogs.filter((l) => isPaidLog(l) && !ownerIds.has(l.workerId)).map((l) => l.paidDate))].sort().reverse();
+  const openDates = payDates.filter((d) => !recorded.has(d));
+  const [pickedDate, setPickedDate] = useState("");
+  const [withdrawn, setWithdrawn] = useState("");
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  if (!owners.length && !ownerProfits.length) return null;
+  const date = openDates.includes(pickedDate) ? pickedDate : openDates[0] || "";
+  const names = owners.map((w) => w.name).join("、") || "老闆";
+  const wages = date ? paidWagesOn(date) : 0;
+  const out = Math.round(Number(withdrawn) || 0);
+  const profit = out - wages;
+  const list = ownerProfits.slice().sort((a, b) => (a.date < b.date ? 1 : -1));
+  const total = list.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+  const save = async () => {
+    if (!window.confirm(`確定記錄嗎？\n\n領出來 ${fmtMoney(out)} − 師傅薪水 ${fmtMoney(wages)} ＝ ${names}利潤 ${fmtMoney(profit)}\n發薪日期：${date}`)) return;
+    setBusy(true);
+    const ok = await addOwnerProfit({ date, withdrawn: out, wages, amount: profit, note: note.trim() });
+    setBusy(false);
+    if (ok) { setWithdrawn(""); setNote(""); setPickedDate(""); }
+  };
+  const remove = async (r) => {
+    if (!window.confirm(`確定刪除 ${r.date} 的利潤紀錄 ${fmtMoney(r.amount)} 嗎？`)) return;
+    setBusy(true);
+    await deleteOwnerProfit(r.id);
+    setBusy(false);
+  };
+  return (
+    <div className="wel-card">
+      <div className="wel-card-title"><Banknote size={14} /> {names}利潤（發薪後剩下的錢）</div>
+      <div className="wel-labor-summary" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", marginBottom: 12 }}>
+        <div className="wel-labor-stat"><span>利潤累計（{list.length} 次）</span><b style={{ color: "var(--teal)" }}>{fmtMoney(total)}</b></div>
+      </div>
+      {list.map((r) => {
+        const now = paidWagesOn(r.date);
+        return (
+          <div key={r.id} className="wel-payout-row">
+            <div className="wel-payout-head">
+              <span style={{ flex: 1, minWidth: 190, fontSize: 13.5 }}>
+                <b className="mono">{r.date}</b>
+                <span className="muted" style={{ display: "block", fontSize: 12.5, marginTop: 2 }}>領出來 {fmtMoney(r.withdrawn)} − 師傅薪水 {fmtMoney(r.wages)}{r.note ? `　${r.note}` : ""}</span>
+                {now !== Number(r.wages) && <span style={{ display: "block", fontSize: 12, color: "var(--amber)", marginTop: 2 }}>這天已領的薪水現在是 {fmtMoney(now)}，跟記錄時不一樣，請確認</span>}
+              </span>
+              <b className="mono wel-payout-amt">＝ {fmtMoney(r.amount)}</b>
+              <button type="button" className="wel-icon-btn" title="刪除這筆利潤紀錄" disabled={busy} onClick={() => remove(r)}><Trash2 size={14} /></button>
+            </div>
+          </div>
+        );
+      })}
+      <div className="wel-payout-title" style={{ marginTop: 16 }}>記錄新的一次</div>
+      {!date ? (
+        <div className="muted" style={{ fontSize: 12.5 }}>先在上面把師傅標記「已領款」，這裡就會帶出那天的薪水。</div>
+      ) : (
+        <>
+          <div className="wel-form-grid">
+            <Field label="發薪日期">
+              <select value={date} onChange={(e) => setPickedDate(e.target.value)}>
+                {openDates.map((d) => <option key={d} value={d}>{d}（薪水 {fmtMoney(paidWagesOn(d))}）</option>)}
+              </select>
+            </Field>
+            <Field label="領出來的金額">
+              <input type="number" min="0" step="1" placeholder="例：200000" value={withdrawn} onChange={(e) => setWithdrawn(e.target.value)} />
+            </Field>
+            <Field label="備註（可不填）">
+              <input value={note} onChange={(e) => setNote(e.target.value)} />
+            </Field>
+          </div>
+          {out > 0 && (
+            <div style={{ fontSize: 13.5, marginBottom: 10 }}>
+              {fmtMoney(out)} − 師傅薪水 {fmtMoney(wages)} ＝ <b className="mono">{fmtMoney(profit)}</b>
+              {profit < 0 && <span style={{ color: "var(--amber)" }}>　領出來的不夠付薪水，請確認金額</span>}
+            </div>
+          )}
+          <button type="button" className="wel-btn-primary" disabled={busy || out <= 0 || profit < 0} onClick={save}><Plus size={15} /> 記錄利潤</button>
+        </>
+      )}
+      <div className="muted" style={{ fontSize: 11.5, marginTop: 10 }}>
+        這裡只是紀錄，不算進支出，也不影響總損益，因為{names}的出工已經算在人工成本裡。不分案場，每個案場看到的都一樣。
+      </div>
+    </div>
+  );
+}
+
 function LaborTab({
-  workers, workLogs, workerById, siteById, newWorker, setNewWorker, addWorker, updateWorkerRate, removeWorker,
+  workers, workLogs, workerById, siteById, newWorker, setNewWorker, addWorker, updateWorkerRate, removeWorker, toggleWorkerOwner,
+  allWorkLogs, ownerProfits, addOwnerProfit, deleteOwnerProfit,
   workLogForm, setWorkLogForm, submitWorkLog, deleteWorkLog, updateWorkLog, setWorkLogsPaid, showToast,
   laborRange, setLaborRange, laborSummaryByWorker, laborRangeTotal, laborRangeDays, laborTotalAllTime, isAllSites, sites, setCurrentSiteId,
   contractWorkLogs, contractRows, addAttendance, deleteAttendance, updateAttendance,
@@ -4171,6 +4301,7 @@ function LaborTab({
   const handleExportExcel = () => exportExcel("師傅出工與薪資", [
     { name: "出工明細", rows: workLogs.map((l) => ({ 日期: l.date, 師傅: workerById[l.workerId]?.name || "已刪除師傅", 天數: Number(l.days) || 0, 日薪: rateOf(l), 補貼項目: allowanceOf(l) > 0 ? l.allowanceType || "補貼" : "", 補貼金額: allowanceOf(l), 薪資: logPay(l, rateOf(l)), 領款日期: l.paidDate || "", 備註: l.note || "" })) },
     { name: "依師傅彙總（目前區間）", rows: laborSummaryByWorker.map((r) => ({ 師傅: workerById[r.workerId]?.name || "已刪除師傅", 出工天數: r.days, 應付薪資: r.wage })) },
+    ...(ownerProfits.length ? [{ name: "老闆利潤", rows: ownerProfits.map((r) => ({ 發薪日期: r.date, 領出金額: r.withdrawn, 師傅薪水: r.wages, 利潤: r.amount, 備註: r.note || "" })) }] : []),
   ]);
   const handleExportWord = () => exportWord("師傅出工與薪資", "師傅出工與薪資", [
     { title: "薪資彙總（" + rangeLabel + "）", headers: ["師傅", "出工天數", "應付薪資"], rows: laborSummaryByWorker.map((r) => [workerById[r.workerId]?.name || "已刪除師傅", fmtNum(r.days), fmtMoney(r.wage)]) },
@@ -4219,6 +4350,9 @@ function LaborTab({
                 )}
                 {WAGE_OPTIONS.map((v) => <option key={v} value={v}>{fmtMoney(v)}</option>)}
               </select>
+              <label className="muted" style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 12, whiteSpace: "nowrap" }} title="出工照樣算成本，但不列入發薪水">
+                <input type="checkbox" checked={!!w.isOwner} onChange={() => toggleWorkerOwner(w.id)} />老闆
+              </label>
               <button className="wel-icon-btn" onClick={() => removeWorker(w.id)}><X size={14} /></button>
             </div>
           ))}
@@ -4279,6 +4413,8 @@ function LaborTab({
       </div>
 
       <WorkerPayoutCard workLogs={workLogs} workerById={workerById} siteById={siteById} rateOf={rateOf} setWorkLogsPaid={setWorkLogsPaid} isAllSites={isAllSites} sites={sites} />
+
+      <OwnerProfitCard allWorkLogs={allWorkLogs} workers={workers} rateOf={rateOf} ownerProfits={ownerProfits} addOwnerProfit={addOwnerProfit} deleteOwnerProfit={deleteOwnerProfit} />
 
       {/* Adjustable range summary */}
       <div className="wel-card">
