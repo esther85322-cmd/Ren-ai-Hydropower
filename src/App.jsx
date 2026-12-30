@@ -1394,7 +1394,7 @@ export default function WaterElectricLedger() {
   };
 
   // ---- 收貨單相簿 (receipt photos, same chunked file storage as contracts) ----
-  const addReceipt = async ({ date, title, note, files }) => {
+  const addReceipt = async ({ date, title, note, files, docType, slipNos, net, tax }) => {
     if (isAllSites) { showToast("請先在左側選擇一個案場，才能新增收貨單"); return false; }
     const metas = [];
     for (const f of files) {
@@ -1402,7 +1402,7 @@ export default function WaterElectricLedger() {
       if (!meta) { metas.forEach((m) => fileRemove(m.id, m.chunks)); return false; }
       metas.push(meta);
     }
-    const rec = { id: uid(), siteId: currentSiteId, date: date || todayStr(), title: (title || "").trim(), note: (note || "").trim(), files: metas };
+    const rec = { id: uid(), siteId: currentSiteId, date: date || todayStr(), title: (title || "").trim(), note: (note || "").trim(), files: metas, ...receiptDocFields({ docType, slipNos, net, tax }) };
     const next = [rec, ...receiptsRef.current];
     setReceipts(next);
     persistReceipts(next);
@@ -1421,6 +1421,64 @@ export default function WaterElectricLedger() {
     const next = receiptsRef.current.filter((r) => r.id !== id);
     setReceipts(next);
     persistReceipts(next);
+  };
+
+  // 補照片：先重新讀一次最新的收貨單再存，避免蓋掉別台裝置剛存的紀錄
+  const changeReceipts = async (change) => {
+    try {
+      const fresh = (await storageGetOrThrow("receipts")) ?? [];
+      if (!Array.isArray(fresh)) throw new Error("bad receipts");
+      const next = change(fresh);
+      if (!(await storageSet("receipts", next))) throw new Error("write failed");
+      setReceipts(next);
+      return true;
+    } catch (err) {
+      console.error("receipts change failed", err);
+      showToast("沒有存成功，請檢查網路後再試一次");
+      return false;
+    }
+  };
+  // pairs: [{ id, file }]，每張照片存到指定的那一筆
+  const storeReceiptPhotos = async (pairs) => {
+    const added = [];
+    for (const { id, file } of pairs) {
+      const meta = await uploadFileMeta(file);
+      if (!meta) { added.forEach((a) => fileRemove(a.meta.id, a.meta.chunks)); return 0; }
+      added.push({ id, meta: { ...meta, srcName: file.name } });
+    }
+    const ok = await changeReceipts((list) => list.map((r) => {
+      const mine = added.filter((a) => a.id === r.id).map((a) => a.meta);
+      return mine.length ? { ...r, files: [...(r.files || []), ...mine] } : r;
+    }));
+    if (!ok) { added.forEach((a) => fileRemove(a.meta.id, a.meta.chunks)); return 0; }
+    return added.length;
+  };
+  const addReceiptPhotos = async (id, files) => {
+    const n = await storeReceiptPhotos(files.map((file) => ({ id, file })));
+    if (n) showToast(`已補上 ${n} 張照片`);
+    return n > 0;
+  };
+  const removeReceiptPhoto = async (id, file) => {
+    if (!window.confirm(`確定要刪除照片「${file.name}」嗎？刪除後無法復原。`)) return;
+    const ok = await changeReceipts((list) => list.map((r) => (r.id === id ? { ...r, files: (r.files || []).filter((f) => f.id !== file.id) } : r)));
+    if (ok) fileRemove(file.id, file.chunks);
+  };
+  // 一次補照片：用檔名找到等這張照片的單據；找不到的不上傳
+  const matchReceiptPhotos = async (files) => {
+    const pairs = [];
+    const unmatched = [];
+    let already = 0;
+    files.forEach((file) => {
+      const key = photoKey(file.name);
+      const owners = receiptsRef.current.flatMap((r) => (r.photoNames || []).map(photoAlts).filter((alts) => alts.includes(key)).map((alts) => ({ r, alts })));
+      if (!owners.length) { unmatched.push(file.name); return; }
+      owners.forEach(({ r, alts }) => {
+        const has = receiptHasPhoto(r, alts) || pairs.some((x) => x.id === r.id && alts.includes(photoKey(x.file.name)));
+        if (has) already += 1; else pairs.push({ id: r.id, file });
+      });
+    });
+    const done = pairs.length ? await storeReceiptPhotos(pairs) : 0;
+    return { done, failed: pairs.length - done, already, unmatched };
   };
 
   // ---- 缺失修改紀錄：發現日期、預判處理、解決日期、最後如何解決 ----
@@ -2501,6 +2559,10 @@ export default function WaterElectricLedger() {
           {tab === "receipts" && (
             <ReceiptsTab
               receipts={siteReceipts}
+              orders={siteOrders}
+              addPhotos={addReceiptPhotos}
+              removePhoto={removeReceiptPhoto}
+              matchPhotos={matchReceiptPhotos}
               siteById={siteById}
               suppliers={suppliers}
               isAllSites={isAllSites}
@@ -5059,8 +5121,149 @@ function ReceiptPhoto({ file }) {
   return <img src={url} alt={file.name} onClick={() => window.open(url, "_blank")} style={{ maxWidth: "100%", width: 380, borderRadius: 8, border: "1px solid var(--border)", cursor: "zoom-in" }} />;
 }
 
-function ReceiptsTab({ receipts, siteById, suppliers, isAllSites, sites, setCurrentSiteId, addReceipt, updateReceipt, deleteReceipt, showToast }) {
-  const [form, setForm] = useState({ date: todayStr(), title: "", note: "" });
+// 單據種類：發票、報價單只留存與核對，金額不會計入支出（支出只看叫貨紀錄）
+const DOC_TYPES = [["slip", "出貨單"], ["invoice", "發票"], ["return", "退貨單"], ["quote", "報價單"]];
+const docTypeName = (t) => (DOC_TYPES.find(([k]) => k === t) || ["", "收貨單"])[1];
+const parseSlipNos = (v) => [...new Set((Array.isArray(v) ? v : String(v || "").split(/[\s,，、;；]+/)).map((x) => String(x).trim()).filter(Boolean))];
+const numOrNull = (v) => (v === "" || v == null || !Number.isFinite(Number(v)) ? null : Number(v));
+const receiptDocFields = ({ docType, slipNos, net, tax }) => {
+  const out = {};
+  if (docType) out.docType = docType;
+  const nos = parseSlipNos(slipNos);
+  if (nos.length) out.slipNos = nos;
+  if (numOrNull(net) != null) { out.net = numOrNull(net); out.tax = numOrNull(tax) ?? 0; }
+  return out;
+};
+const photoKey = (n) => String(n || "").normalize("NFC").trim().toLowerCase().replace(/\s+/g, " ");
+// photoNames 的每一項是一張照片；可以是一個檔名，或 [新檔名, 舊檔名]，改名前後都認得
+const photoAlts = (n) => (Array.isArray(n) ? n : [n]).map(photoKey);
+const receiptHasPhoto = (r, alts) => (r.files || []).some((f) => alts.includes(photoKey(f.srcName || "")));
+const orderHasSlip = (o, nos) => { const t = String(o.note || "").split(/[^0-9A-Za-z]+/); return nos.some((n) => t.includes(n)); };
+
+// 把共用出貨單號的發票併成一組（一張發票可含多張出貨單，一張出貨單也可拆成多張發票），再跟叫貨紀錄比金額
+function invoiceGroups(receipts, orders) {
+  const groups = [];
+  receipts.filter((r) => r.docType === "invoice" && (r.slipNos || []).length && r.net != null).forEach((inv) => {
+    const hit = groups.filter((g) => inv.slipNos.some((n) => g.nos.has(n)));
+    const g = { nos: new Set(inv.slipNos), invoices: [inv] };
+    hit.forEach((h) => { h.nos.forEach((n) => g.nos.add(n)); g.invoices.push(...h.invoices); groups.splice(groups.indexOf(h), 1); });
+    groups.push(g);
+  });
+  return groups.map((g) => {
+    const nos = [...g.nos].sort();
+    const lines = orders.filter((o) => orderHasSlip(o, nos));
+    const booked = lines.reduce((a, o) => a + (Number(o.amount) || 0), 0);
+    const net = g.invoices.reduce((a, r) => a + r.net, 0);
+    const tax = g.invoices.reduce((a, r) => a + (r.tax || 0), 0);
+    const missing = nos.filter((n) => !lines.some((o) => orderHasSlip(o, [n])));
+    const diff = Math.round((booked - net) * 100) / 100;
+    return { nos, date: g.invoices.map((r) => r.date).sort()[0], title: g.invoices[0].title, count: g.invoices.length, net, tax, booked, diff, missing, ok: !missing.length && Math.abs(diff) <= 2 };
+  }).sort((a, b) => (a.date < b.date ? 1 : -1));
+}
+
+function InvoiceCheckCard({ receipts, orders }) {
+  const groups = useMemo(() => invoiceGroups(receipts, orders), [receipts, orders]);
+  if (!groups.length) return null;
+  const bad = groups.filter((g) => !g.ok).length;
+  return (
+    <div className="wel-card">
+      <div className="wel-card-title"><Scale size={14} /> 發票核對（發票金額 對 叫貨紀錄）</div>
+      <div style={{ fontSize: 12.5, marginBottom: 8, color: bad ? "var(--amber)" : "var(--green)" }}>{bad ? `有 ${bad} 組對不起來，請看下面標示` : `${groups.length} 組全部相符`}</div>
+      <div className="wel-table-wrap" style={{ overflowX: "auto" }}>
+        <table className="wel-table" style={{ whiteSpace: "nowrap" }}>
+          <thead><tr><th>日期</th><th>廠商</th><th>出貨單號</th><th className="right">發票未稅</th><th className="right">稅額</th><th className="right">發票含稅</th><th className="right">帳本未稅</th><th>結果</th></tr></thead>
+          <tbody>
+            {groups.map((g) => (
+              <tr key={g.nos.join("-")}>
+                <td className="mono">{g.date}</td><td>{g.title}{g.count > 1 ? `（${g.count} 張發票）` : ""}</td>
+                <td className="mono" style={{ fontSize: 11.5 }}>{g.nos.map((n) => <div key={n}>{n}</div>)}</td>
+                <td className="right mono">{fmtMoney(g.net)}</td><td className="right mono">{fmtMoney(g.tax)}</td><td className="right mono">{fmtMoney(g.net + g.tax)}</td>
+                <td className="right mono">{fmtMoney(g.booked)}</td>
+                <td style={{ color: g.ok ? "var(--green)" : "var(--red)", whiteSpace: "nowrap" }}>{g.ok ? "相符" : g.missing.length ? `帳本沒有 ${g.missing.join("、")}` : `差 ${fmtNum(g.diff)}`}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="muted" style={{ fontSize: 11.5, marginTop: 6 }}>發票只用來核對，不會再算一次支出。相差 2 元以內是四捨五入，視為相符。</div>
+    </div>
+  );
+}
+
+function BulkPhotoCard({ receipts, matchPhotos }) {
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState(null);
+  const ref = useRef(null);
+  const waiting = receipts.flatMap((r) => (r.photoNames || []).filter((n) => !receiptHasPhoto(r, photoAlts(n))).map((n) => (Array.isArray(n) ? n[0] : n)));
+  if (!waiting.length && !result) return null;
+  const onPick = async (e) => {
+    const list = Array.from(e.target.files || []);
+    e.target.value = "";
+    if (!list.length) return;
+    setBusy(true);
+    setResult(null);
+    const res = await matchPhotos(list);
+    setBusy(false);
+    setResult(res);
+  };
+  return (
+    <div className="wel-card">
+      <div className="wel-card-title"><ImagePlus size={14} /> 一次補照片（還缺 {waiting.length} 張）</div>
+      <div className="muted" style={{ fontSize: 12.5, marginBottom: 8 }}>到放照片的那台電腦打開這一頁，按下面按鈕，把資料夾裡的照片全部選起來。網頁會用檔名自動放到對的單子，對不到的不會上傳。</div>
+      <input ref={ref} type="file" accept="image/*" multiple style={{ display: "none" }} onChange={onPick} />
+      <button type="button" className="wel-btn-primary" disabled={busy} onClick={() => ref.current && ref.current.click()}>{busy ? "上傳中…請不要關掉網頁" : <><Upload size={14} /> 選擇照片（可全選）</>}</button>
+      {result && (
+        <div style={{ fontSize: 12.5, marginTop: 8 }}>
+          <div style={{ color: result.failed ? "var(--red)" : "var(--green)" }}>{result.failed ? `有 ${result.failed} 張沒有上傳成功，請再選一次` : `已放好 ${result.done} 張`}{result.already ? `，${result.already} 張之前就有了` : ""}</div>
+          {result.unmatched.length > 0 && <div className="muted" style={{ wordBreak: "break-all" }}>對不到單子、沒有上傳：{result.unmatched.join("、")}</div>}
+        </div>
+      )}
+      {waiting.length > 0 && (
+        <details style={{ marginTop: 8, fontSize: 12 }}><summary className="muted" style={{ cursor: "pointer" }}>看還缺哪些檔案</summary><div className="muted" style={{ wordBreak: "break-all" }}>{waiting.join("、")}</div></details>
+      )}
+    </div>
+  );
+}
+
+function ReceiptAddPhoto({ id, addPhotos }) {
+  const [busy, setBusy] = useState(false);
+  const ref = useRef(null);
+  const onPick = async (e) => {
+    const list = Array.from(e.target.files || []);
+    e.target.value = "";
+    if (!list.length) return;
+    setBusy(true);
+    await addPhotos(id, list);
+    setBusy(false);
+  };
+  return (
+    <div style={{ marginTop: 8 }}>
+      <input ref={ref} type="file" accept="image/*" multiple style={{ display: "none" }} onChange={onPick} />
+      <button type="button" className="wel-btn-ghost" disabled={busy} onClick={() => ref.current && ref.current.click()}>{busy ? "上傳中…" : <><ImagePlus size={12} /> 補照片</>}</button>
+    </div>
+  );
+}
+
+function ReceiptDocFields({ value, onChange }) {
+  const set = (patch) => onChange({ ...value, ...patch });
+  return (
+    <>
+      <Field label="種類">
+        <select value={value.docType} onChange={(e) => set({ docType: e.target.value })}>
+          <option value="">收貨單（不分）</option>
+          {DOC_TYPES.map(([k, n]) => <option key={k} value={k}>{n}</option>)}
+        </select>
+      </Field>
+      <Field label="出貨單號（選填，多張用逗號隔開）" wide><input placeholder="例：1151216114, 1151216119" value={value.slipNos} onChange={(e) => set({ slipNos: e.target.value })} /></Field>
+      <Field label="未稅金額（選填）"><input type="number" value={value.net} onChange={(e) => set({ net: e.target.value })} /></Field>
+      <Field label="稅額（選填）"><input type="number" value={value.tax} onChange={(e) => set({ tax: e.target.value })} /></Field>
+    </>
+  );
+}
+
+function ReceiptsTab({ receipts, orders, addPhotos, removePhoto, matchPhotos, siteById, suppliers, isAllSites, sites, setCurrentSiteId, addReceipt, updateReceipt, deleteReceipt, showToast }) {
+  const emptyForm = () => ({ date: todayStr(), title: "", note: "", docType: "", slipNos: "", net: "", tax: "" });
+  const [form, setForm] = useState(emptyForm);
   const [photos, setPhotos] = useState([]);
   const [busy, setBusy] = useState(false);
   const [query, setQuery] = useState("");
@@ -5078,19 +5281,19 @@ function ReceiptsTab({ receipts, siteById, suppliers, isAllSites, sites, setCurr
   };
   const submit = async () => {
     if (isAllSites) { showToast("請先在左側選擇一個案場，才能新增收貨單"); return; }
-    if (!photos.length) { showToast("請先拍照或選擇收貨單照片"); return; }
+    if (!photos.length && !(form.docType && form.net !== "")) { showToast("請先拍照或選擇照片（沒有照片的話，請填種類和未稅金額）"); return; }
     setBusy(true);
     const ok = await addReceipt({ ...form, files: photos });
     setBusy(false);
-    if (ok) { setPhotos([]); setForm({ date: todayStr(), title: "", note: "" }); }
+    if (ok) { setPhotos([]); setForm(emptyForm()); }
   };
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return receipts;
-    return receipts.filter((r) => (r.title || "").toLowerCase().includes(q) || (r.note || "").toLowerCase().includes(q) || (r.date || "").includes(q));
+    return receipts.filter((r) => (r.title || "").toLowerCase().includes(q) || (r.note || "").toLowerCase().includes(q) || (r.date || "").includes(q) || (r.slipNos || []).some((n) => n.toLowerCase().includes(q)) || docTypeName(r.docType).includes(q));
   }, [receipts, query]);
-  const startEdit = (r) => { setEditingId(r.id); setDraft({ date: r.date, title: r.title || "", note: r.note || "" }); };
-  const saveEdit = (id) => { updateReceipt(id, { date: draft.date, title: draft.title.trim(), note: draft.note.trim() }); setEditingId(null); setDraft(null); };
+  const startEdit = (r) => { setEditingId(r.id); setDraft({ date: r.date, title: r.title || "", note: r.note || "", docType: r.docType || "", slipNos: (r.slipNos || []).join(", "), net: r.net ?? "", tax: r.tax ?? "" }); };
+  const saveEdit = (id) => { updateReceipt(id, { docType: undefined, slipNos: undefined, net: undefined, tax: undefined, date: draft.date, title: draft.title.trim(), note: draft.note.trim(), ...receiptDocFields(draft) }); setEditingId(null); setDraft(null); };
 
   return (
     <div className="wel-page">
@@ -5116,6 +5319,7 @@ function ReceiptsTab({ receipts, siteById, suppliers, isAllSites, sites, setCurr
           <Field label="備註" wide>
             <input placeholder="選填，例：10/20 水管進貨" value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} />
           </Field>
+          <ReceiptDocFields value={form} onChange={setForm} />
         </div>
         <input ref={camRef} type="file" accept="image/*" capture="environment" style={{ display: "none" }} onChange={onPick} />
         <input ref={galRef} type="file" accept="image/*" multiple style={{ display: "none" }} onChange={onPick} />
@@ -5136,11 +5340,14 @@ function ReceiptsTab({ receipts, siteById, suppliers, isAllSites, sites, setCurr
         <button type="button" className="wel-btn-primary" disabled={busy} onClick={submit}>{busy ? "上傳中…（照片較大時需要一點時間）" : <><Plus size={15} /> 儲存收貨單</>}</button>
       </div>
 
+      <BulkPhotoCard receipts={receipts} matchPhotos={matchPhotos} />
+      <InvoiceCheckCard receipts={receipts} orders={orders} />
+
       <div className="wel-card">
         <div className="wel-card-title-row">
           <div className="wel-card-title"><CalendarRange size={14} /> 收貨單紀錄（依年月點開查詢）</div>
           <div className="wel-filter">
-            <input className="wel-scan-input" placeholder="搜尋廠商／備註／日期" value={query} onChange={(e) => setQuery(e.target.value)} style={{ width: 190 }} />
+            <input className="wel-scan-input" placeholder="搜尋廠商／單號／備註／日期" value={query} onChange={(e) => setQuery(e.target.value)} style={{ width: 190 }} />
           </div>
         </div>
         {filtered.length === 0 && <Empty text={receipts.length ? "沒有符合的收貨單" : "尚未新增任何收貨單"} />}
@@ -5162,6 +5369,7 @@ function ReceiptsTab({ receipts, siteById, suppliers, isAllSites, sites, setCurr
                           <Field label="日期"><input type="date" value={draft.date} onChange={(e) => setDraft({ ...draft, date: e.target.value })} /></Field>
                           <Field label="廠商 / 標題" wide><input value={draft.title} onChange={(e) => setDraft({ ...draft, title: e.target.value })} /></Field>
                           <Field label="備註" wide><input value={draft.note} onChange={(e) => setDraft({ ...draft, note: e.target.value })} /></Field>
+                          <ReceiptDocFields value={draft} onChange={setDraft} />
                         </div>
                         <div style={{ display: "flex", gap: 8 }}>
                           <button type="button" className="wel-btn-primary" onClick={() => saveEdit(r.id)}>儲存修改</button>
@@ -5175,15 +5383,30 @@ function ReceiptsTab({ receipts, siteById, suppliers, isAllSites, sites, setCurr
                           <span className="mono">{r.date}</span>
                           <span className="wel-discussion-topic">{r.title || "（未填標題）"}</span>
                           {isAllSites && <span className="wel-tag">{siteById[r.siteId]?.name || "—"}</span>}
-                          <span className="muted mono" style={{ fontSize: 11.5 }}>{r.files.length} 張</span>
+                          {r.docType && <span className="wel-tag">{docTypeName(r.docType)}</span>}
+                          {r.pending && <span className="wel-chip" style={{ color: "var(--amber)" }}>待確認</span>}
+                          {r.net != null && <span className="mono" style={{ fontSize: 12 }}>{fmtMoney(r.net + (r.tax || 0))}{r.tax ? "（含稅）" : ""}</span>}
+                          <span className="muted mono" style={{ fontSize: 11.5 }}>{r.files.length ? `${r.files.length} 張` : "還沒有照片"}</span>
                           <button className="wel-icon-btn" onClick={(e) => { e.stopPropagation(); startEdit(r); }}><Pencil size={14} /></button>
                           <button className="wel-icon-btn" onClick={(e) => { e.stopPropagation(); deleteReceipt(r.id); }}><Trash2 size={14} /></button>
                         </div>
                         {r.note && <div className="wel-discussion-note muted">{r.note}</div>}
+                        {(r.slipNos || []).length > 0 && <div className="wel-discussion-note muted mono" style={{ fontSize: 11.5 }}>單號 {r.slipNos.join("、")}</div>}
                         {isOpen && (
-                          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 8 }}>
-                            {r.files.map((f) => <ReceiptPhoto key={f.id} file={f} />)}
-                          </div>
+                          <>
+                            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 8 }}>
+                              {r.files.map((f) => (
+                                <div key={f.id}>
+                                  <ReceiptPhoto file={f} />
+                                  <div className="muted" style={{ fontSize: 11.5, display: "flex", alignItems: "center", gap: 4 }}><span style={{ wordBreak: "break-all" }}>{f.srcName || f.name}</span><button type="button" className="wel-icon-btn" title="刪除這張照片" onClick={() => removePhoto(r.id, f)}><Trash2 size={12} /></button></div>
+                                </div>
+                              ))}
+                            </div>
+                            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "flex-end" }}>
+                              <ReceiptAddPhoto id={r.id} addPhotos={addPhotos} />
+                              {r.pending && <button type="button" className="wel-btn-ghost" onClick={() => updateReceipt(r.id, { pending: false })}><CheckCircle2 size={12} /> 已經確認好了</button>}
+                            </div>
+                          </>
                         )}
                       </>
                     )}
