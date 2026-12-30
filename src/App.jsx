@@ -1504,11 +1504,14 @@ export default function WaterElectricLedger() {
   };
 
   // ---- 會計師帳：會計帳／401 報表（全公司共用，不分案場；檔案同樣分段存 Firestore，只在紀錄上留檔案資訊） ----
-  const addAcctDoc = async ({ kind, period, year, title, filedDate, tax, direction, note, files }) => {
+  const addAcctDoc = async ({ kind, period, year, title, filedDate, tax, direction, formType, note, files }) => {
     const list = acctDocsRef.current;
     if (kind === "vat401") {
       if (!year || !period) { showToast("請選擇年度和期別"); return false; }
       if (list.some((d) => d.kind === "vat401" && d.year === String(year) && d.period === period)) { showToast(`${year} 年 ${period} 的 401 報表已經有了，請直接在那一筆上傳檔案`); return false; }
+    } else if (kind === "payroll") {
+      if (formType !== "blank" && !year) { showToast("請填寫薪資表的年度"); return false; }
+      if (!files || !files.length) { showToast("請先選擇薪資表檔案"); return false; }
     } else if (!period) { showToast(kind === "einvoice" ? "請選擇電子發票的年月" : "請選擇帳的年月"); return false; }
     const metas = [];
     for (const f of files || []) {
@@ -1520,6 +1523,8 @@ export default function WaterElectricLedger() {
       ? { id: uid(), kind, year: String(year), period, filedDate: filedDate || "", tax: tax === "" || tax == null ? null : Math.round(Number(tax) || 0), note: (note || "").trim(), files: metas }
       : kind === "einvoice"
         ? { id: uid(), kind, period, direction: direction || "", title: (title || "").trim(), note: (note || "").trim(), files: metas }
+        : kind === "payroll"
+        ? { id: uid(), kind, formType: formType === "blank" ? "blank" : "filled", year: formType === "blank" ? "" : String(year), title: (title || "").trim(), note: (note || "").trim(), files: metas }
         : { id: uid(), kind: "ledger", period, title: (title || "").trim(), note: (note || "").trim(), files: metas };
     const next = [...list, rec];
     setAcctDocs(next);
@@ -1534,7 +1539,7 @@ export default function WaterElectricLedger() {
   };
   const deleteAcctDoc = (id) => {
     const rec = acctDocsRef.current.find((d) => d.id === id);
-    if (!rec || !window.confirm(`確定要刪除這筆${rec.kind === "vat401" ? "401 報表" : rec.kind === "einvoice" ? "電子發票" : "會計帳"}（含 ${rec.files?.length || 0} 個檔案）嗎？刪除後無法復原。`)) return;
+    if (!rec || !window.confirm(`確定要刪除這筆${rec.kind === "vat401" ? "401 報表" : rec.kind === "einvoice" ? "電子發票" : rec.kind === "payroll" ? "薪資表" : "會計帳"}（含 ${rec.files?.length || 0} 個檔案）嗎？刪除後無法復原。`)) return;
     (rec.files || []).forEach((f) => fileRemove(f.id, f.chunks));
     const next = acctDocsRef.current.filter((d) => d.id !== id);
     setAcctDocs(next);
@@ -8758,8 +8763,8 @@ function AcctFileRow({ doc, addFiles, removeFile, openFile }) {
 
 function AccountantTab({ docs, addDoc, updateDoc, deleteDoc, addFiles, removeFile, openFile, showToast }) {
   const thisYear = String(new Date().getFullYear());
-  const [sub, setSub] = useState("vat401"); // vat401 | einvoice | ledger
-  const emptyForm = () => ({ period: localToday().slice(0, 7), year: thisYear, vatPeriod: "", title: "", filedDate: "", tax: "", direction: "", note: "" });
+  const [sub, setSub] = useState("vat401"); // vat401 | einvoice | ledger | payroll
+  const emptyForm = () => ({ period: localToday().slice(0, 7), year: thisYear, vatPeriod: "", title: "", filedDate: "", tax: "", direction: "", formType: "filled", note: "" });
   const [form, setForm] = useState(emptyForm);
   const [picked, setPicked] = useState([]);
   const [busy, setBusy] = useState(false);
@@ -8771,7 +8776,9 @@ function AccountantTab({ docs, addDoc, updateDoc, deleteDoc, addFiles, removeFil
   const ledgers = useMemo(() => docs.filter((d) => d.kind === "ledger").sort((a, b) => (a.period < b.period ? 1 : -1)), [docs]);
   const vats = useMemo(() => docs.filter((d) => d.kind === "vat401").sort((a, b) => (a.year !== b.year ? (a.year < b.year ? 1 : -1) : VAT_PERIODS.indexOf(b.period) - VAT_PERIODS.indexOf(a.period))), [docs]);
   const einvoices = useMemo(() => docs.filter((d) => d.kind === "einvoice").sort((a, b) => (a.period < b.period ? 1 : -1)), [docs]);
-  const list = sub === "vat401" ? vats : sub === "einvoice" ? einvoices : ledgers;
+  // 薪資表：空白表固定排最上面，其餘依年度新到舊
+  const payrolls = useMemo(() => docs.filter((d) => d.kind === "payroll").sort((a, b) => (a.formType !== b.formType ? (a.formType === "blank" ? -1 : 1) : (b.year || "").localeCompare(a.year || ""))), [docs]);
+  const list = sub === "vat401" ? vats : sub === "einvoice" ? einvoices : sub === "payroll" ? payrolls : ledgers;
 
   const onPick = (e) => {
     const l = Array.from(e.target.files || []);
@@ -8782,6 +8789,8 @@ function AccountantTab({ docs, addDoc, updateDoc, deleteDoc, addFiles, removeFil
     setBusy(true);
     const ok = sub === "vat401"
       ? await addDoc({ kind: "vat401", year: form.year, period: form.vatPeriod, filedDate: form.filedDate, tax: form.tax, note: form.note, files: picked })
+      : sub === "payroll"
+      ? await addDoc({ kind: "payroll", formType: form.formType, year: form.year, title: form.title, note: form.note, files: picked })
       : await addDoc({ kind: sub, period: form.period, title: form.title, direction: form.direction, note: form.note, files: picked });
     setBusy(false);
     if (ok) { setPicked([]); setForm(emptyForm()); }
@@ -8790,6 +8799,8 @@ function AccountantTab({ docs, addDoc, updateDoc, deleteDoc, addFiles, removeFil
     setEditingId(d.id);
     setDraft(d.kind === "vat401"
       ? { year: d.year, period: d.period, filedDate: d.filedDate || "", tax: d.tax == null ? "" : String(d.tax), note: d.note || "" }
+      : d.kind === "payroll"
+      ? { formType: d.formType || "filled", year: d.year || thisYear, title: d.title || "", note: d.note || "" }
       : { period: d.period, title: d.title || "", direction: d.direction || "", note: d.note || "" });
   };
   const saveEdit = (d) => {
@@ -8797,6 +8808,9 @@ function AccountantTab({ docs, addDoc, updateDoc, deleteDoc, addFiles, removeFil
       if (!draft.year || !draft.period) { showToast("請選擇年度和期別"); return; }
       if (docs.some((x) => x.id !== d.id && x.kind === "vat401" && x.year === String(draft.year) && x.period === draft.period)) { showToast("這一期已經有另一筆 401 報表了"); return; }
       updateDoc(d.id, { year: String(draft.year), period: draft.period, filedDate: draft.filedDate, tax: draft.tax === "" ? null : Math.round(Number(draft.tax) || 0), note: draft.note.trim() });
+    } else if (d.kind === "payroll") {
+      if (draft.formType !== "blank" && !draft.year) { showToast("請填寫薪資表的年度"); return; }
+      updateDoc(d.id, { formType: draft.formType, year: draft.formType === "blank" ? "" : String(draft.year), title: draft.title.trim(), note: draft.note.trim() });
     } else {
       if (!draft.period) { showToast("請選擇帳的年月"); return; }
       updateDoc(d.id, d.kind === "einvoice"
@@ -8808,8 +8822,9 @@ function AccountantTab({ docs, addDoc, updateDoc, deleteDoc, addFiles, removeFil
   };
   const heading = (d) => d.kind === "vat401" ? `${d.year} 年 ${d.period} 401 報表`
     : d.kind === "einvoice" ? `${d.period} 電子發票${d.direction ? "（" + d.direction + "）" : ""}${d.title ? " · " + d.title : ""}`
+    : d.kind === "payroll" ? `${d.formType === "blank" ? "空白薪資表" : `${d.year} 年度 薪資表`}${d.title ? " · " + d.title : ""}`
     : `${d.period} 會計帳${d.title ? " · " + d.title : ""}`;
-  const subName = sub === "vat401" ? "401 報表" : sub === "einvoice" ? "電子發票" : "會計帳";
+  const subName = sub === "vat401" ? "401 報表" : sub === "einvoice" ? "電子發票" : sub === "payroll" ? "薪資表" : "會計帳";
 
   return (
     <div className="wel-page">
@@ -8825,12 +8840,18 @@ function AccountantTab({ docs, addDoc, updateDoc, deleteDoc, addFiles, removeFil
           <button type="button" className={sub === "vat401" ? "wel-btn-primary" : "wel-btn-ghost"} onClick={() => setSub("vat401")}><FileText size={14} /> 401 報表（{vats.length}）</button>
           <button type="button" className={sub === "einvoice" ? "wel-btn-primary" : "wel-btn-ghost"} onClick={() => setSub("einvoice")}><Receipt size={14} /> 電子發票（{einvoices.length}）</button>
           <button type="button" className={sub === "ledger" ? "wel-btn-primary" : "wel-btn-ghost"} onClick={() => setSub("ledger")}><BookOpen size={14} /> 會計帳（{ledgers.length}）</button>
+          <button type="button" className={sub === "payroll" ? "wel-btn-primary" : "wel-btn-ghost"} onClick={() => setSub("payroll")}><FileText size={14} /> 薪資表（{payrolls.length}）</button>
         </div>
-        <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>這裡是全公司共用的，不分案場；分三區：營業稅 401 申報書、電子發票、會計師給的帳（可傳 PDF、照片、Excel、Word）。</div>
+        <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>這裡是全公司共用的，不分案場；分四區：營業稅 401 申報書、電子發票、會計師給的帳、薪資表（可傳 PDF、照片、Excel、Word）。</div>
       </div>
 
       <div className="wel-card wel-form">
         <div className="wel-card-title"><Plus size={14} /> 新增{subName}</div>
+        {sub === "payroll" && (
+          <div style={{ fontSize: 12.5, marginBottom: 10, color: "var(--amber)" }}>
+            填好的薪資表如果有身分證字號、住址，請不要傳到這裡，改存在自己的電腦或直接交給會計。這裡只存檔案，不會影響支出和損益。
+          </div>
+        )}
         <div className="wel-form-grid">
           {sub === "vat401" ? (
             <>
@@ -8843,6 +8864,16 @@ function AccountantTab({ docs, addDoc, updateDoc, deleteDoc, addFiles, removeFil
               </Field>
               <Field label="申報日期（選填）"><input type="date" value={form.filedDate} onChange={(e) => setForm({ ...form, filedDate: e.target.value })} /></Field>
               <Field label="應納(＋)／應退(－)稅額（選填）"><input type="number" placeholder="例：12000 或 -3500" value={form.tax} onChange={(e) => setForm({ ...form, tax: e.target.value })} /></Field>
+            </>
+          ) : sub === "payroll" ? (
+            <>
+              <Field label="種類">
+                <select value={form.formType} onChange={(e) => setForm({ ...form, formType: e.target.value })}>
+                  <option value="filled">填好的薪資表</option><option value="blank">空白表</option>
+                </select>
+              </Field>
+              {form.formType !== "blank" && <Field label="年度"><input type="number" min="2000" max="2100" value={form.year} onChange={(e) => setForm({ ...form, year: e.target.value })} /></Field>}
+              <Field label="名稱（選填）" wide><input placeholder="例：會計提供" value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} /></Field>
             </>
           ) : (
             <>
@@ -8895,6 +8926,16 @@ function AccountantTab({ docs, addDoc, updateDoc, deleteDoc, addFiles, removeFil
                         </Field>
                         <Field label="申報日期"><input type="date" value={draft.filedDate} onChange={(e) => setDraft({ ...draft, filedDate: e.target.value })} /></Field>
                         <Field label="應納(＋)／應退(－)稅額"><input type="number" value={draft.tax} onChange={(e) => setDraft({ ...draft, tax: e.target.value })} /></Field>
+                      </>
+                    ) : d.kind === "payroll" ? (
+                      <>
+                        <Field label="種類">
+                          <select value={draft.formType} onChange={(e) => setDraft({ ...draft, formType: e.target.value })}>
+                            <option value="filled">填好的薪資表</option><option value="blank">空白表</option>
+                          </select>
+                        </Field>
+                        {draft.formType !== "blank" && <Field label="年度"><input type="number" value={draft.year} onChange={(e) => setDraft({ ...draft, year: e.target.value })} /></Field>}
+                        <Field label="名稱" wide><input value={draft.title} onChange={(e) => setDraft({ ...draft, title: e.target.value })} /></Field>
                       </>
                     ) : (
                       <>
