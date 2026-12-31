@@ -691,6 +691,8 @@ export default function WaterElectricLedger() {
     () => (isAllSites ? clientClaims : clientClaims.filter((c) => c.siteId === currentSiteId)),
     [clientClaims, currentSiteId, isAllSites]
   );
+  // 補照片不分案場：所有等照片的收貨單和加油發票都算進來，免得選單一案場時漏看
+  const photoOwners = useMemo(() => [...receipts, ...acctDocs.filter((d) => d.kind === "fuel")], [receipts, acctDocs]);
   const siteReceipts = useMemo(
     () => (isAllSites ? receipts : receipts.filter((r) => r.siteId === currentSiteId)),
     [receipts, currentSiteId, isAllSites]
@@ -1465,18 +1467,7 @@ export default function WaterElectricLedger() {
   };
   // 一次補照片：用檔名找到等這張照片的單據；找不到的不上傳
   const matchReceiptPhotos = async (files) => {
-    const pairs = [];
-    const unmatched = [];
-    let already = 0;
-    files.forEach((file) => {
-      const key = photoKey(file.name);
-      const owners = receiptsRef.current.flatMap((r) => (r.photoNames || []).map(photoAlts).filter((alts) => alts.includes(key)).map((alts) => ({ r, alts })));
-      if (!owners.length) { unmatched.push(file.name); return; }
-      owners.forEach(({ r, alts }) => {
-        const has = receiptHasPhoto(r, alts) || pairs.some((x) => x.id === r.id && alts.includes(photoKey(x.file.name)));
-        if (has) already += 1; else pairs.push({ id: r.id, file });
-      });
-    });
+    const { pairs, unmatched, already } = pairPhotos(files, receiptsRef.current);
     const done = pairs.length ? await storeReceiptPhotos(pairs) : 0;
     return { done, failed: pairs.length - done, already, unmatched };
   };
@@ -1597,7 +1588,7 @@ export default function WaterElectricLedger() {
   };
   const deleteAcctDoc = (id) => {
     const rec = acctDocsRef.current.find((d) => d.id === id);
-    if (!rec || !window.confirm(`確定要刪除這筆${rec.kind === "vat401" ? "401 報表" : rec.kind === "einvoice" ? "電子發票" : rec.kind === "payroll" ? "薪資表" : "會計帳"}（含 ${rec.files?.length || 0} 個檔案）嗎？刪除後無法復原。`)) return;
+    if (!rec || !window.confirm(`確定要刪除這筆${rec.kind === "vat401" ? "401 報表" : rec.kind === "einvoice" ? "電子發票" : rec.kind === "payroll" ? "薪資表" : rec.kind === "fuel" ? "加油發票" : "會計帳"}（含 ${rec.files?.length || 0} 個檔案）嗎？刪除後無法復原。`)) return;
     (rec.files || []).forEach((f) => fileRemove(f.id, f.chunks));
     const next = acctDocsRef.current.filter((d) => d.id !== id);
     setAcctDocs(next);
@@ -1622,6 +1613,56 @@ export default function WaterElectricLedger() {
     setAcctDocs(next);
     persistAcctDocs(next);
     fileRemove(file.id, file.chunks);
+  };
+
+  // 師傅加油發票：存在 acctdocs（kind: "fuel"），只給會計用，不算進支出與損益。存之前先重讀最新資料，避免蓋掉別台剛存的
+  const changeAcctDocs = async (change) => {
+    try {
+      const fresh = (await storageGetOrThrow("acctdocs")) ?? [];
+      if (!Array.isArray(fresh)) throw new Error("bad acctdocs");
+      const next = change(fresh);
+      if (!(await storageSet("acctdocs", next))) throw new Error("write failed");
+      setAcctDocs(next);
+      return true;
+    } catch (err) {
+      console.error("acctdocs change failed", err);
+      showToast("沒有存成功，請檢查網路後再試一次");
+      return false;
+    }
+  };
+  // pairs: [{ id, file }]；回傳存成功的張數
+  const storeFuelPhotos = async (pairs, newDoc) => {
+    const added = [];
+    const undo = () => added.forEach((a) => fileRemove(a.meta.id, a.meta.chunks));
+    for (const { id, file } of pairs) {
+      const meta = await uploadFileMeta(file);
+      if (!meta) { undo(); return -1; }
+      added.push({ id, meta: { ...meta, srcName: file.name } });
+    }
+    const ok = await changeAcctDocs((list) => (newDoc ? [...list, newDoc] : list).map((d) => {
+      const mine = added.filter((a) => a.id === d.id).map((a) => a.meta);
+      return mine.length ? { ...d, files: [...(d.files || []), ...mine] } : d;
+    }));
+    if (!ok) { undo(); return -1; }
+    return added.length;
+  };
+  const addFuelInvoice = async (fields, files) => {
+    const id = uid();
+    const n = await storeFuelPhotos((files || []).map((file) => ({ id, file })), { id, kind: "fuel", ...fields, files: [] });
+    if (n >= 0) showToast("已儲存加油發票");
+    return n >= 0;
+  };
+  const updateFuelInvoice = (id, patch) => changeAcctDocs((list) => list.map((d) => (d.id === id ? { ...d, ...patch } : d)));
+  // 收貨單和加油發票的照片可以一起選，各自放到對的地方
+  const matchAllPhotos = async (files) => {
+    const a = await matchReceiptPhotos(files);
+    const b = await matchFuelPhotos(files);
+    return { done: a.done + b.done, failed: a.failed + b.failed, already: a.already + b.already, unmatched: a.unmatched.filter((n) => b.unmatched.includes(n)) };
+  };
+  const matchFuelPhotos = async (files) => {
+    const { pairs, unmatched, already } = pairPhotos(files, acctDocsRef.current.filter((d) => d.kind === "fuel"));
+    const done = pairs.length ? Math.max(0, await storeFuelPhotos(pairs)) : 0;
+    return { done, failed: pairs.length - done, already, unmatched };
   };
 
   // ---- 估價單（僅供對照，不計入任何總結算） ----
@@ -2562,7 +2603,7 @@ export default function WaterElectricLedger() {
               orders={siteOrders}
               addPhotos={addReceiptPhotos}
               removePhoto={removeReceiptPhoto}
-              matchPhotos={matchReceiptPhotos}
+              matchPhotos={matchAllPhotos} photoOwners={photoOwners}
               siteById={siteById}
               suppliers={suppliers}
               isAllSites={isAllSites}
@@ -2805,6 +2846,7 @@ export default function WaterElectricLedger() {
               addFiles={addAcctFiles}
               removeFile={removeAcctFile}
               openFile={openContractFile}
+              workers={workers} addFuel={addFuelInvoice} updateFuel={updateFuelInvoice} matchPhotos={matchAllPhotos} photoOwners={photoOwners}
               showToast={showToast}
             />
           )}
@@ -5146,6 +5188,22 @@ const photoKey = (n) => String(n || "").normalize("NFC").trim().toLowerCase().re
 // photoNames 的每一項是一張照片；可以是一個檔名，或 [新檔名, 舊檔名]，改名前後都認得
 const photoAlts = (n) => (Array.isArray(n) ? n : [n]).map(photoKey);
 const receiptHasPhoto = (r, alts) => (r.files || []).some((f) => alts.includes(photoKey(f.srcName || "")));
+// 用檔名把照片配到等這張照片的紀錄
+function pairPhotos(files, records) {
+  const pairs = [];
+  const unmatched = [];
+  let already = 0;
+  files.forEach((file) => {
+    const key = photoKey(file.name);
+    const owners = records.flatMap((r) => (r.photoNames || []).map(photoAlts).filter((alts) => alts.includes(key)).map((alts) => ({ r, alts })));
+    if (!owners.length) { unmatched.push(file.name); return; }
+    owners.forEach(({ r, alts }) => {
+      const has = receiptHasPhoto(r, alts) || pairs.some((x) => x.id === r.id && alts.includes(photoKey(x.file.name)));
+      if (has) already += 1; else pairs.push({ id: r.id, file });
+    });
+  });
+  return { pairs, unmatched, already };
+}
 const orderHasSlip = (o, nos) => { const t = String(o.note || "").split(/[^0-9A-Za-z]+/); return nos.some((n) => t.includes(n)); };
 
 // 把共用出貨單號的發票併成一組（一張發票可含多張出貨單，一張出貨單也可拆成多張發票），再跟叫貨紀錄比金額
@@ -5217,7 +5275,7 @@ function BulkPhotoCard({ receipts, matchPhotos }) {
   return (
     <div className="wel-card">
       <div className="wel-card-title"><ImagePlus size={14} /> 一次補照片（還缺 {waiting.length} 張）</div>
-      <div className="muted" style={{ fontSize: 12.5, marginBottom: 8 }}>到放照片的那台電腦打開這一頁，按下面按鈕，把資料夾裡的照片全部選起來。網頁會用檔名自動放到對的單子，對不到的不會上傳。</div>
+      <div className="muted" style={{ fontSize: 12.5, marginBottom: 8 }}>到放照片的那台電腦打開這一頁，按下面按鈕，把資料夾裡的照片全部選起來。收貨單和師傅加油發票可以一起選，網頁會用檔名自動放到對的地方，對不到的不會上傳。</div>
       <input ref={ref} type="file" accept="image/*" multiple style={{ display: "none" }} onChange={onPick} />
       <button type="button" className="wel-btn-primary" disabled={busy} onClick={() => ref.current && ref.current.click()}>{busy ? "上傳中…請不要關掉網頁" : <><Upload size={14} /> 選擇照片（可全選）</>}</button>
       {result && (
@@ -5269,7 +5327,7 @@ function ReceiptDocFields({ value, onChange }) {
   );
 }
 
-function ReceiptsTab({ receipts, orders, addPhotos, removePhoto, matchPhotos, siteById, suppliers, isAllSites, sites, setCurrentSiteId, addReceipt, updateReceipt, deleteReceipt, showToast }) {
+function ReceiptsTab({ receipts, photoOwners, orders, addPhotos, removePhoto, matchPhotos, siteById, suppliers, isAllSites, sites, setCurrentSiteId, addReceipt, updateReceipt, deleteReceipt, showToast }) {
   const emptyForm = () => ({ date: todayStr(), title: "", note: "", docType: "", slipNos: "", net: "", tax: "" });
   const [form, setForm] = useState(emptyForm);
   const [photos, setPhotos] = useState([]);
@@ -5348,7 +5406,7 @@ function ReceiptsTab({ receipts, orders, addPhotos, removePhoto, matchPhotos, si
         <button type="button" className="wel-btn-primary" disabled={busy} onClick={submit}>{busy ? "上傳中…（照片較大時需要一點時間）" : <><Plus size={15} /> 儲存收貨單</>}</button>
       </div>
 
-      <BulkPhotoCard receipts={receipts} matchPhotos={matchPhotos} />
+      <BulkPhotoCard receipts={photoOwners} matchPhotos={matchPhotos} />
       <InvoiceCheckCard receipts={receipts} orders={orders} />
 
       <div className="wel-card">
@@ -8992,9 +9050,163 @@ function AcctFileRow({ doc, addFiles, removeFile, openFile }) {
   );
 }
 
-function AccountantTab({ docs, addDoc, updateDoc, deleteDoc, addFiles, removeFile, openFile, showToast }) {
+const fuelTaxId = { yes: "有打統編", no: "沒打統編", "": "統編未確認" };
+const emptyFuel = () => ({ date: localToday(), workerId: "", invoiceNo: "", gross: "", tax: "", taxId: "", note: "" });
+
+function FuelFields({ value, onChange, workers }) {
+  const set = (patch) => onChange({ ...value, ...patch });
+  return (
+    <div className="wel-form-grid">
+      <Field label="發票日期"><input type="date" value={value.date} onChange={(e) => set({ date: e.target.value })} /></Field>
+      <Field label="誰的發票">
+        <select value={value.workerId} onChange={(e) => set({ workerId: e.target.value })}>
+          <option value="">還不確定是誰</option>
+          {workers.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+        </select>
+      </Field>
+      <Field label="發票號碼"><input placeholder="例：AB12345678" value={value.invoiceNo} onChange={(e) => set({ invoiceNo: e.target.value })} /></Field>
+      <Field label="含稅金額"><input type="number" min="0" value={value.gross} onChange={(e) => set({ gross: e.target.value })} /></Field>
+      <Field label="稅額（照發票填，沒寫就空白）"><input type="number" min="0" value={value.tax} onChange={(e) => set({ tax: e.target.value })} /></Field>
+      <Field label="公司統編">
+        <select value={value.taxId} onChange={(e) => set({ taxId: e.target.value })}>
+          {["", "yes", "no"].map((k) => <option key={k} value={k}>{fuelTaxId[k]}</option>)}
+        </select>
+      </Field>
+      <Field label="備註（選填）" wide><input value={value.note} onChange={(e) => set({ note: e.target.value })} /></Field>
+    </div>
+  );
+}
+
+// 師傅提供的加油發票：記是誰的、金額、照片，交給會計用；不算進支出（油錢補貼已經在出工紀錄裡）
+function FuelInvoicePanel({ docs, workers, addFuel, updateFuel, deleteDoc, removeFile, openFile, addFiles, matchPhotos, photoOwners, showToast }) {
+  const [form, setForm] = useState(emptyFuel);
+  const [picked, setPicked] = useState([]);
+  const [busy, setBusy] = useState(false);
+  const [who, setWho] = useState("all");
+  const [openId, setOpenId] = useState(null);
+  const [editingId, setEditingId] = useState(null);
+  const [draft, setDraft] = useState(null);
+  const pickRef = useRef(null);
+
+  const nameOf = (d) => (d.workerId ? workers.find((w) => w.id === d.workerId)?.name || d.workerName || "（已刪除的師傅）" : "還不確定是誰");
+  const toFields = (v, selfId) => {
+    const gross = numOrNull(v.gross);
+    const tax = numOrNull(v.tax);
+    const invoiceNo = v.invoiceNo.replace(/[^0-9A-Za-z]/g, "").toUpperCase();
+    if (!v.date) { showToast("請填寫發票日期"); return null; }
+    if (gross == null || gross <= 0) { showToast("請填寫含稅金額"); return null; }
+    if (tax != null && (tax < 0 || tax >= gross)) { showToast("稅額不對，請再看一次發票"); return null; }
+    if (invoiceNo && docs.some((d) => d.id !== selfId && d.invoiceNo === invoiceNo)) { showToast(`發票 ${invoiceNo} 已經登記過了`); return null; }
+    return { date: v.date, period: v.date.slice(0, 7), workerId: v.workerId, workerName: workers.find((w) => w.id === v.workerId)?.name || "", invoiceNo, gross, tax, taxId: v.taxId, note: v.note.trim() };
+  };
+  const submit = async () => {
+    const fields = toFields(form, null);
+    if (!fields) return;
+    setBusy(true);
+    const ok = await addFuel(fields, picked);
+    setBusy(false);
+    if (ok) { setForm(emptyFuel()); setPicked([]); }
+  };
+  const saveEdit = async (id) => {
+    const fields = toFields(draft, id);
+    if (fields && await updateFuel(id, fields)) { setEditingId(null); setDraft(null); }
+  };
+  const startEdit = (d) => { setEditingId(d.id); setDraft({ date: d.date, workerId: d.workerId || "", invoiceNo: d.invoiceNo || "", gross: d.gross ?? "", tax: d.tax ?? "", taxId: d.taxId || "", note: d.note || "" }); };
+
+  const people = Object.values(docs.reduce((acc, d) => {
+    const k = d.workerId || "";
+    const p = acc[k] || (acc[k] = { key: k, name: nameOf(d), count: 0, gross: 0 });
+    p.count += 1;
+    p.gross += Number(d.gross) || 0;
+    return acc;
+  }, {}));
+  const shown = docs.filter((d) => who === "all" || (d.workerId || "") === who).sort((a, b) => (a.date < b.date ? 1 : -1));
+  const total = shown.reduce((a, d) => a + (Number(d.gross) || 0), 0);
+  const exportRows = () => exportExcel("師傅加油發票", [{
+    name: "師傅加油發票",
+    rows: shown.map((d) => ({ 日期: d.date, 師傅: nameOf(d), 發票號碼: d.invoiceNo || "", 未稅: d.tax == null ? "" : d.gross - d.tax, 稅額: d.tax ?? "", 含稅: d.gross, 公司統編: fuelTaxId[d.taxId || ""], 備註: d.note || "" })),
+  }]);
+
+  return (
+    <>
+      <div className="wel-card wel-form">
+        <div className="wel-card-title"><Plus size={14} /> 新增師傅加油發票</div>
+        <div style={{ fontSize: 12.5, marginBottom: 10, color: "var(--amber)" }}>這裡只留給會計用，不會算進支出和損益（油錢補貼已經記在出工紀錄裡，不會重複算）。</div>
+        <FuelFields value={form} onChange={setForm} workers={workers} />
+        <input ref={pickRef} type="file" accept="image/*,application/pdf" multiple style={{ display: "none" }} onChange={(e) => { const l = Array.from(e.target.files || []); e.target.value = ""; setPicked((p) => [...p, ...l]); }} />
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 8 }}>
+          <button type="button" className="wel-btn-ghost" onClick={() => pickRef.current && pickRef.current.click()}><ImagePlus size={14} /> 選擇發票照片</button>
+          {picked.length > 0 && <span className="muted" style={{ fontSize: 12, wordBreak: "break-all" }}>{picked.map((f) => f.name).join("、")}</span>}
+          {picked.length > 0 && <button type="button" className="wel-icon-btn" title="清掉選好的照片" onClick={() => setPicked([])}><X size={12} /></button>}
+        </div>
+        <button type="button" className="wel-btn-primary" disabled={busy} onClick={submit}>{busy ? "上傳中…" : <><Plus size={15} /> 儲存加油發票</>}</button>
+      </div>
+
+      <BulkPhotoCard receipts={photoOwners} matchPhotos={matchPhotos} />
+
+      <div className="wel-card">
+        <div className="wel-card-title-row">
+          <div className="wel-card-title"><Receipt size={14} /> 誰的發票</div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <div className="wel-filter">
+              <select value={who} onChange={(e) => setWho(e.target.value)}>
+                <option value="all">全部（{docs.length} 張）</option>
+                {people.map((p) => <option key={p.key} value={p.key}>{p.name}（{p.count} 張）</option>)}
+              </select>
+            </div>
+            {docs.length > 0 && <button type="button" className="wel-btn-ghost" onClick={exportRows}><Download size={13} /> 匯出給會計</button>}
+          </div>
+        </div>
+        {people.length > 0 && (
+          <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: 13 }}>
+            {people.map((p) => <span key={p.key} style={p.key ? undefined : { color: "var(--amber)" }}>{p.name}：{p.count} 張，<span className="mono">{fmtMoney(p.gross)}</span></span>)}
+          </div>
+        )}
+        <div style={{ marginTop: 6, fontSize: 13 }}>目前顯示 {shown.length} 張，含稅合計 <b className="mono">{fmtMoney(total)}</b></div>
+      </div>
+
+      <div className="wel-discussion-list">
+        {shown.length === 0 && <div className="wel-card"><Empty text="尚未新增任何加油發票" /></div>}
+        {shown.map((d) => {
+          const isOpen = openId === d.id;
+          return (
+            <div key={d.id} className="wel-discussion-card">
+              {editingId === d.id ? (
+                <div className="wel-timeline-wrap" style={{ padding: 0 }}>
+                  <FuelFields value={draft} onChange={setDraft} workers={workers} />
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button type="button" className="wel-btn-primary" onClick={() => saveEdit(d.id)}>儲存修改</button>
+                    <button type="button" className="wel-btn-ghost" onClick={() => { setEditingId(null); setDraft(null); }}>取消</button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="wel-discussion-head wel-row-clickable" onClick={() => setOpenId(isOpen ? null : d.id)}>
+                    {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                    <span className="mono">{d.date}</span>
+                    <span className="wel-discussion-topic" style={d.workerId ? undefined : { color: "var(--amber)" }}>{nameOf(d)}</span>
+                    <span className="mono" style={{ fontSize: 12 }}>{fmtMoney(d.gross)}（含稅）</span>
+                    <span className="wel-chip" style={{ color: d.taxId === "yes" ? "var(--green)" : "var(--amber)" }}>{fuelTaxId[d.taxId || ""]}</span>
+                    <span className="muted mono" style={{ fontSize: 11.5 }}>{(d.files || []).length ? `${d.files.length} 張照片` : "還沒有照片"}</span>
+                    <button className="wel-icon-btn" onClick={(e) => { e.stopPropagation(); startEdit(d); }}><Pencil size={14} /></button>
+                    <button className="wel-icon-btn" onClick={(e) => { e.stopPropagation(); deleteDoc(d.id); }}><Trash2 size={14} /></button>
+                  </div>
+                  <div className="wel-discussion-note muted mono" style={{ fontSize: 11.5 }}>發票 {d.invoiceNo || "號碼未填"}{d.tax != null ? `　未稅 ${fmtMoney(d.gross - d.tax)}　稅 ${fmtMoney(d.tax)}` : ""}</div>
+                  {d.note && <div className="wel-discussion-note muted">{d.note}</div>}
+                  {isOpen && <AcctFileRow doc={d} addFiles={addFiles} removeFile={removeFile} openFile={openFile} />}
+                </>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </>
+  );
+}
+
+function AccountantTab({ docs, addDoc, updateDoc, deleteDoc, addFiles, removeFile, openFile, workers, addFuel, updateFuel, matchPhotos, photoOwners, showToast }) {
   const thisYear = String(new Date().getFullYear());
-  const [sub, setSub] = useState("vat401"); // vat401 | einvoice | ledger | payroll
+  const [sub, setSub] = useState("vat401"); // vat401 | einvoice | ledger | payroll | fuel
   const emptyForm = () => ({ period: localToday().slice(0, 7), year: thisYear, vatPeriod: "", title: "", filedDate: "", tax: "", direction: "", formType: "filled", note: "" });
   const [form, setForm] = useState(emptyForm);
   const [picked, setPicked] = useState([]);
@@ -9009,6 +9221,7 @@ function AccountantTab({ docs, addDoc, updateDoc, deleteDoc, addFiles, removeFil
   const einvoices = useMemo(() => docs.filter((d) => d.kind === "einvoice").sort((a, b) => (a.period < b.period ? 1 : -1)), [docs]);
   // 薪資表：空白表固定排最上面，其餘依年度新到舊
   const payrolls = useMemo(() => docs.filter((d) => d.kind === "payroll").sort((a, b) => (a.formType !== b.formType ? (a.formType === "blank" ? -1 : 1) : (b.year || "").localeCompare(a.year || ""))), [docs]);
+  const fuels = useMemo(() => docs.filter((d) => d.kind === "fuel"), [docs]);
   const list = sub === "vat401" ? vats : sub === "einvoice" ? einvoices : sub === "payroll" ? payrolls : ledgers;
 
   const onPick = (e) => {
@@ -9072,10 +9285,13 @@ function AccountantTab({ docs, addDoc, updateDoc, deleteDoc, addFiles, removeFil
           <button type="button" className={sub === "einvoice" ? "wel-btn-primary" : "wel-btn-ghost"} onClick={() => setSub("einvoice")}><Receipt size={14} /> 電子發票（{einvoices.length}）</button>
           <button type="button" className={sub === "ledger" ? "wel-btn-primary" : "wel-btn-ghost"} onClick={() => setSub("ledger")}><BookOpen size={14} /> 會計帳（{ledgers.length}）</button>
           <button type="button" className={sub === "payroll" ? "wel-btn-primary" : "wel-btn-ghost"} onClick={() => setSub("payroll")}><FileText size={14} /> 薪資表（{payrolls.length}）</button>
+          <button type="button" className={sub === "fuel" ? "wel-btn-primary" : "wel-btn-ghost"} onClick={() => setSub("fuel")}><Receipt size={14} /> 師傅加油發票（{fuels.length}）</button>
         </div>
-        <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>這裡是全公司共用的，不分案場；分四區：營業稅 401 申報書、電子發票、會計師給的帳、薪資表（可傳 PDF、照片、Excel、Word）。</div>
+        <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>這裡是全公司共用的，不分案場；分五區：營業稅 401 申報書、電子發票、會計師給的帳、薪資表、師傅加油發票（可傳 PDF、照片、Excel、Word）。</div>
       </div>
 
+      {sub === "fuel" && <FuelInvoicePanel docs={fuels} workers={workers} addFuel={addFuel} updateFuel={updateFuel} deleteDoc={deleteDoc} removeFile={removeFile} openFile={openFile} addFiles={addFiles} matchPhotos={matchPhotos} photoOwners={photoOwners} showToast={showToast} />}
+      {sub !== "fuel" && <>
       <div className="wel-card wel-form">
         <div className="wel-card-title"><Plus size={14} /> 新增{subName}</div>
         {sub === "payroll" && (
@@ -9211,6 +9427,7 @@ function AccountantTab({ docs, addDoc, updateDoc, deleteDoc, addFiles, removeFil
           );
         })}
       </div>
+      </>}
     </div>
   );
 }
