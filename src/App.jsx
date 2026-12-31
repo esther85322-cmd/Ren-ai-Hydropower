@@ -1652,6 +1652,13 @@ export default function WaterElectricLedger() {
     if (n >= 0) showToast("已儲存加油發票");
     return n >= 0;
   };
+  const saveYearTask = (year, key, patch) => changeAcctDocs((list) => {
+    const y = String(year);
+    const old = list.find((d) => d.kind === "yeartask" && d.year === y);
+    const rec = old || { id: uid(), kind: "yeartask", year: y, tasks: {}, files: [] };
+    const next = { ...rec, tasks: { ...rec.tasks, [key]: { ...(rec.tasks || {})[key], ...patch } } };
+    return old ? list.map((d) => (d.id === old.id ? next : d)) : [...list, next];
+  });
   const updateFuelInvoice = (id, patch) => changeAcctDocs((list) => list.map((d) => (d.id === id ? { ...d, ...patch } : d)));
   // 收貨單和加油發票的照片可以一起選，各自放到對的地方
   const matchAllPhotos = async (files) => {
@@ -2445,6 +2452,7 @@ export default function WaterElectricLedger() {
           removeSite={removeSite}
           siteBreakdown={siteBreakdown}
           onEnterSite={enterSite}
+          notice={<YearTaskCard docs={acctDocs} saveTask={saveYearTask} />}
         />
       ) : (
       <div className="wel-shell">
@@ -2506,6 +2514,7 @@ export default function WaterElectricLedger() {
 
         {/* Main */}
         <main className="wel-main">
+          {tab !== "accountant" && <YearTaskCard docs={acctDocs} saveTask={saveYearTask} />}
           {tab === "dashboard" && (
             <Dashboard
               totalCost={totalCost}
@@ -2846,7 +2855,7 @@ export default function WaterElectricLedger() {
               addFiles={addAcctFiles}
               removeFile={removeAcctFile}
               openFile={openContractFile}
-              workers={workers} addFuel={addFuelInvoice} updateFuel={updateFuelInvoice} matchPhotos={matchAllPhotos} photoOwners={photoOwners}
+              workers={workers} saveYearTask={saveYearTask} addFuel={addFuelInvoice} updateFuel={updateFuelInvoice} matchPhotos={matchAllPhotos} photoOwners={photoOwners}
               showToast={showToast}
             />
           )}
@@ -9050,6 +9059,62 @@ function AcctFileRow({ doc, addFiles, removeFile, openFile }) {
   );
 }
 
+// 年底報稅提醒：每年 12/22 開始，做好、交出去都打勾才會消失。只記有沒有做，不存身分證、薪資等內容
+const YEAR_TASKS = [
+  { key: "interest", name: "銀行利息調查表", hint: "看存摺 6/21 和 12/21 的利息，填好後 1 月份連同發票一起交給會計師事務所" },
+  { key: "payroll", name: "年度薪資表", hint: "有身分證字號，檔案不要放上網頁，這裡只打勾" },
+];
+const YEAR_TASK_FROM = 2026;
+// 現在輪到哪一年：12/22 起算當年，1/1～12/21 還是前一年的
+const yearTaskYear = (today) => Number(today.slice(0, 4)) - (today.slice(5) >= "12-22" ? 0 : 1);
+const yearTaskOf = (docs, year) => docs.find((d) => d.kind === "yeartask" && d.year === String(year));
+const yearTaskOpen = (docs, year) => {
+  if (year < YEAR_TASK_FROM) return [];
+  const rec = yearTaskOf(docs, year);
+  return YEAR_TASKS.filter((t) => !rec?.tasks?.[t.key]?.made || !rec?.tasks?.[t.key]?.sent);
+};
+
+function YearTaskCard({ docs, saveTask, always }) {
+  const [busy, setBusy] = useState(false);
+  const year = yearTaskYear(localToday());
+  const open = yearTaskOpen(docs, year);
+  if (!open.length && !always) return null;
+  if (year < YEAR_TASK_FROM) return null;
+  const rec = yearTaskOf(docs, year);
+  const save = async (key, patch) => { setBusy(true); await saveTask(year, key, patch); setBusy(false); };
+  return (
+    <div className="wel-card" style={{ marginBottom: 16, ...(open.length ? { border: "1px solid var(--amber)" } : {}) }}>
+      <div className="wel-card-title" style={{ color: open.length ? "var(--amber)" : "var(--green)" }}>
+        {open.length ? <AlertTriangle size={14} /> : <CheckCircle2 size={14} />} {year - 1911} 年度報稅要交的東西（{open.length ? `還有 ${open.length} 件沒完成` : "都完成了"}）
+      </div>
+      {YEAR_TASKS.map((t) => {
+        const v = rec?.tasks?.[t.key] || {};
+        return (
+          <div key={t.key} style={{ padding: "8px 0", borderTop: "1px solid var(--border)" }}>
+            <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "center", fontSize: 13.5 }}>
+              <b style={{ minWidth: 120 }}>{t.name}</b>
+              {[["made", "做好了"], ["sent", "交給會計師了"]].map(([k, label]) => (
+                <label key={k} style={{ display: "flex", gap: 6, alignItems: "center", cursor: "pointer" }}>
+                  <input type="checkbox" style={{ width: 18, height: 18 }} disabled={busy} checked={!!v[k]} onChange={(e) => save(t.key, { [k]: e.target.checked ? localToday() : "" })} />
+                  {label}{v[k] ? <span className="muted mono" style={{ fontSize: 11.5 }}>{v[k]}</span> : null}
+                </label>
+              ))}
+              {t.key === "payroll" && (
+                <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                  要交的日期{v.due ? "" : <span style={{ color: "var(--amber)" }}>（待確認）</span>}
+                  <input type="date" disabled={busy} value={v.due || ""} onChange={(e) => save(t.key, { due: e.target.value })} />
+                </label>
+              )}
+            </div>
+            <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>{t.hint}</div>
+          </div>
+        );
+      })}
+      <div className="muted" style={{ fontSize: 11.5 }}>每年 12/22 開始提醒，兩件都做好、交出去才會消失。</div>
+    </div>
+  );
+}
+
 const fuelTaxId = { yes: "有打統編", no: "沒打統編", "": "統編未確認" };
 const emptyFuel = () => ({ date: localToday(), workerId: "", invoiceNo: "", gross: "", tax: "", taxId: "", note: "" });
 
@@ -9204,7 +9269,7 @@ function FuelInvoicePanel({ docs, workers, addFuel, updateFuel, deleteDoc, remov
   );
 }
 
-function AccountantTab({ docs, addDoc, updateDoc, deleteDoc, addFiles, removeFile, openFile, workers, addFuel, updateFuel, matchPhotos, photoOwners, showToast }) {
+function AccountantTab({ docs, addDoc, updateDoc, deleteDoc, addFiles, removeFile, openFile, workers, saveYearTask, addFuel, updateFuel, matchPhotos, photoOwners, showToast }) {
   const thisYear = String(new Date().getFullYear());
   const [sub, setSub] = useState("vat401"); // vat401 | einvoice | ledger | payroll | fuel
   const emptyForm = () => ({ period: localToday().slice(0, 7), year: thisYear, vatPeriod: "", title: "", filedDate: "", tax: "", direction: "", formType: "filled", note: "" });
@@ -9278,6 +9343,8 @@ function AccountantTab({ docs, addDoc, updateDoc, deleteDoc, addFiles, removeFil
           <h1 className="wel-h1">會計師帳</h1>
         </div>
       </div>
+
+      <YearTaskCard docs={docs} saveTask={saveYearTask} always />
 
       <div className="wel-card" style={{ padding: 10 }}>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -10237,7 +10304,7 @@ function OtherExpensesTab({
 
 function SiteLandingPage({
   projectName, setProjectName, editingName, setEditingName, saveName,
-  sites, addSite, renameSite, removeSite, siteBreakdown, onEnterSite,
+  sites, addSite, renameSite, removeSite, siteBreakdown, onEnterSite, notice,
 }) {
   const [newSite, setNewSite] = useState({ name: "", address: "", copyFrom: "" });
   const [showAdd, setShowAdd] = useState(false);
@@ -10292,6 +10359,7 @@ function SiteLandingPage({
         </div>
       </div>
 
+      {notice}
       <div className="wel-site-grid wel-site-grid-landing">
         {/* All-sites overview card */}
         {sites.length > 1 && (
